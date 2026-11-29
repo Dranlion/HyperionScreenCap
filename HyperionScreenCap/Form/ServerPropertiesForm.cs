@@ -16,6 +16,7 @@ namespace HyperionScreenCap
         public bool SaveRequested { get; private set; }
         private HyperionServer _defaultServerConfiguration;
         private ComboBox cbDx11Monitor;
+        private CheckBox chkDx11GpuDownscale;
 
         /// <summary>
         /// Item of the monitor picker. A null device path means "use the indices".
@@ -128,6 +129,19 @@ namespace HyperionScreenCap
 
             cbDx11Monitor.SelectedItem = selected;
             cbDx11Monitor.SelectedIndexChanged += cbDx11Monitor_SelectedIndexChanged;
+
+            chkDx11GpuDownscale = new CheckBox
+            {
+                Text = "GPU downscale (less VRAM, experimental)",
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                Checked = TaskConfiguration.Dx11GpuDownscale,
+                Margin = new Padding(4, 4, 4, 4)
+            };
+            tblDx11Values.RowCount = 7;
+            tblDx11Values.RowStyles.Add(new RowStyle());
+            tblDx11Values.Controls.Add(chkDx11GpuDownscale, 0, 6);
+            tblDx11Values.SetColumnSpan(chkDx11GpuDownscale, 2);
         }
 
         private MonitorChoice GetSelectedMonitorChoice()
@@ -157,12 +171,16 @@ namespace HyperionScreenCap
             bool dx11 = rbcmDx11.Checked;
             bool monitorPicked = !string.IsNullOrEmpty(GetSelectedMonitorChoice()?.DevicePath);
             cbDx11Monitor.Enabled = dx11;
+            if ( chkDx11GpuDownscale != null )
+                chkDx11GpuDownscale.Enabled = dx11;
             cbDx11AdapterIndex.Enabled = dx11 && !monitorPicked;
             cbDx11MonitorIndex.Enabled = dx11 && !monitorPicked;
         }
 
         private void SaveFormFields()
         {
+            if ( chkDx11GpuDownscale != null )
+                TaskConfiguration.Dx11GpuDownscale = chkDx11GpuDownscale.Checked;
             MonitorChoice monitorChoice = GetSelectedMonitorChoice();
             TaskConfiguration.Dx11MonitorDevicePath = monitorChoice?.DevicePath;
             TaskConfiguration.Dx11MonitorName = monitorChoice?.DevicePath == null ? null : monitorChoice.Name;

@@ -25,6 +25,7 @@ namespace HyperionScreenCap.Helper
         private readonly List<HyperionClient> _hyperionClients;
         private volatile bool _captureEnabled;
         private volatile bool _reinitRequested;
+        private bool _debugFrameSaved;
         private Thread _captureThread;
 
         public bool CaptureEnabled { get { return _captureEnabled; } }
@@ -56,6 +57,7 @@ namespace HyperionScreenCap.Helper
             try
             {
                 LOG.Info($"{this}: Initializing screen capture");
+                _debugFrameSaved = false;
                 _screenCapture.Initialize();
                 LOG.Info($"{this}: Screen capture initialized");
             }
@@ -108,7 +110,8 @@ namespace HyperionScreenCap.Helper
 
                 case CaptureMethod.DX11:
                     return new DX11ScreenCapture(_configuration.Dx11AdapterIndex, _configuration.Dx11MonitorIndex, _configuration.Dx11MonitorDevicePath,
-                        _configuration.Dx11ImageScalingFactor, _configuration.Dx11MaxFps, _configuration.Dx11FrameCaptureTimeout);
+                        _configuration.Dx11ImageScalingFactor, _configuration.Dx11MaxFps, _configuration.Dx11FrameCaptureTimeout,
+                        _configuration.Dx11GpuDownscale);
 
                 default:
                     throw new NotImplementedException($"The capture method {_configuration.CaptureMethod} is not supported yet");
@@ -166,6 +169,7 @@ namespace HyperionScreenCap.Helper
         {
             int width = _screenCapture.CaptureWidth;
             int height = _screenCapture.CaptureHeight;
+            SaveDebugFrame(imageData, width, height);
             foreach ( HyperionClient hyperionClient in _hyperionClients )
             {
                 if ( !hyperionClient.IsConnected() )
@@ -182,6 +186,31 @@ namespace HyperionScreenCap.Helper
 
             // Uncomment the following to enable debugging
             // MiscUtils.SaveRGBArrayToImageFile(imageData, width, height, AppConstants.DEBUG_IMAGE_FILE_NAME);
+        }
+
+        /// <summary>
+        /// Saves the first frame after each initialization next to the logs, to check what is sent to Hyperion.
+        /// </summary>
+        private void SaveDebugFrame(byte[] imageData, int width, int height)
+        {
+            if ( _debugFrameSaved )
+                return;
+            _debugFrameSaved = true;
+            try
+            {
+                string fileName = System.IO.Path.Combine(MiscUtils.GetLogDirectory(), $"capture-{_configuration.Id}.png");
+                MiscUtils.SaveRGBArrayToImageFile(imageData, width, height, fileName);
+
+                long sum = 0;
+                foreach ( byte value in imageData )
+                    sum += value;
+                double average = imageData.Length == 0 ? 0 : (double) sum / imageData.Length;
+                LOG.Info($"{this}: First frame {width}×{height} saved to {fileName}, average brightness {average:0.0}/255");
+            }
+            catch ( Exception ex )
+            {
+                LOG.Warn($"{this}: Unable to save the debug frame", ex);
+            }
         }
 
         private void CaptureLoop()

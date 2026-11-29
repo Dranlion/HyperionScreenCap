@@ -28,6 +28,10 @@ namespace HyperionScreenCap.Model
         /// Human readable name of the captured monitor, for display only.
         /// </summary>
         public String Dx11MonitorName { get; set; }
+        /// <summary>
+        /// Downscale with a compute shader instead of mipmaps (lower video memory use). Experimental.
+        /// </summary>
+        public bool Dx11GpuDownscale { get; set; }
         public List<HyperionServer> HyperionServers { get; set; }
 
         public static HyperionTaskConfiguration BuildUsingLegacySettings()

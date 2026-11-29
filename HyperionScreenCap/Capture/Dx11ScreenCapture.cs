@@ -1,4 +1,4 @@
-﻿using HyperionScreenCap.Capture;
+using HyperionScreenCap.Capture;
 using log4net;
 using SharpDX;
 using SharpDX.D3DCompiler;
@@ -54,6 +54,7 @@ void main(uint3 id : SV_DispatchThreadID)
         private readonly int _scalingFactor;
         private readonly int _maxFps;
         private readonly int _frameCaptureTimeout;
+        private readonly bool _gpuDownscaleAllowed;
 
         private Factory1 _factory;
         private Adapter1 _adapter;
@@ -109,8 +110,10 @@ void main(uint3 id : SV_DispatchThreadID)
             return response.ToString();
         }
 
-        public DX11ScreenCapture(int adapterIndex, int monitorIndex, string monitorDevicePath, int scalingFactor, int maxFps, int frameCaptureTimeout)
+        public DX11ScreenCapture(int adapterIndex, int monitorIndex, string monitorDevicePath, int scalingFactor, int maxFps, int frameCaptureTimeout,
+            bool gpuDownscaleAllowed)
         {
+            _gpuDownscaleAllowed = gpuDownscaleAllowed;
             _adapterIndex = adapterIndex;
             _monitorIndex = monitorIndex;
             _monitorDevicePath = monitorDevicePath;
@@ -278,7 +281,8 @@ void main(uint3 id : SV_DispatchThreadID)
             CaptureWidth = Math.Max(1, _width / _scalingFactor);
             CaptureHeight = Math.Max(1, _height / _scalingFactor);
 
-            _useGpuDownscale = _scalingFactor > 1
+            _useGpuDownscale = _gpuDownscaleAllowed
+                && _scalingFactor > 1
                 && (screenDescription.BindFlags & BindFlags.ShaderResource) != 0
                 && TryCreateGpuDownscale();
 

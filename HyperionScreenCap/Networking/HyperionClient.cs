@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
@@ -30,7 +30,8 @@ namespace HyperionScreenCap.Networking
 
         private TcpClient _socket;
         protected Stream _stream;
-        private readonly byte[] _drainBuffer = new byte[4096];
+        private DateTime _connectedAtUtc;
+        private long _framesSent;
 
         public HyperionClient(string host, int port, int priority, int messageDuration)
         {
@@ -56,8 +57,7 @@ namespace HyperionScreenCap.Networking
             var socket = new TcpClient
             {
                 SendTimeout = AppConstants.PROTO_CLIENT_SOCKET_TIMEOUT,
-                ReceiveTimeout = AppConstants.PROTO_CLIENT_SOCKET_TIMEOUT,
-                NoDelay = true
+                ReceiveTimeout = AppConstants.PROTO_CLIENT_SOCKET_TIMEOUT
             };
 
             try
@@ -71,6 +71,8 @@ namespace HyperionScreenCap.Networking
                 _socket = socket;
                 _stream = socket.GetStream();
                 Initialized = true;
+                _connectedAtUtc = DateTime.UtcNow;
+                _framesSent = 0;
                 OnConnected();
                 ConsecutiveFailures = 0;
                 NextConnectAttemptUtc = DateTime.MinValue;
@@ -130,11 +132,13 @@ namespace HyperionScreenCap.Networking
             try
             {
                 SendImageDataMessage(pixeldata, width, height);
-                DrainIncomingData();
+                _framesSent++;
             }
             catch
             {
                 // The server went away (restart, sleep, network...): reconnect later
+                double seconds = (DateTime.UtcNow - _connectedAtUtc).TotalSeconds;
+                LOG.Warn($"{this}: send failed after {_framesSent} frame(s) of {width}×{height} in {seconds:0.0} s ({(seconds > 0 ? _framesSent / seconds : 0):0.0} frames/s)");
                 Disconnect(false);
                 RegisterFailure();
                 throw;
@@ -147,20 +151,6 @@ namespace HyperionScreenCap.Networking
             int exponent = Math.Min(ConsecutiveFailures - 1, 5);
             int delay = Math.Min(AppConstants.HYPERION_RECONNECT_MAX_DELAY_MILLIS, AppConstants.HYPERION_RECONNECT_BASE_DELAY_MILLIS << exponent);
             NextConnectAttemptUtc = DateTime.UtcNow.AddMilliseconds(delay);
-        }
-
-        /// <summary>
-        /// Hyperion answers some messages. Nobody reads the replies, so they are discarded to keep the
-        /// socket buffers from filling up during long sessions.
-        /// </summary>
-        private void DrainIncomingData()
-        {
-            while ( _socket != null && _socket.Available > 0 )
-            {
-                int toRead = Math.Min(_socket.Available, _drainBuffer.Length);
-                if ( _stream.Read(_drainBuffer, 0, toRead) <= 0 )
-                    break;
-            }
         }
 
         private void TryClearPriority()
