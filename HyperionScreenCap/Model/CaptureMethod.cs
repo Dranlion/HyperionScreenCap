@@ -2,7 +2,6 @@
 
 namespace HyperionScreenCap.Model
 {
-    [Serializable]
     public enum CaptureMethod
     {
         DX9,

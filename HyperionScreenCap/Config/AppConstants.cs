@@ -1,6 +1,3 @@
-﻿using System;
-using System.IO;
-
 namespace HyperionScreenCap.Config
 {
     class AppConstants
@@ -61,15 +58,14 @@ namespace HyperionScreenCap.Config
         public const int CAPTURE_FAILURE_DETECTION_INTERVAL = 2000;
 
         /// <summary>
-        /// File name for debugging screen captured by this application.
+        /// Refresh interval of the status and previews in the settings window.
         /// </summary>
-        public static string DEBUG_IMAGE_FILE_NAME = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
-            + Path.DirectorySeparatorChar + "hyperion-capture-debug.png";
+        public const int UI_REFRESH_INTERVAL_MILLIS = 250;
 
         /// <summary>
         /// Name of the application's log file.
         /// </summary>
-        public static string LOG_FILE_NAME = "hyperion-screen-capture.log";
+        public const string LOG_FILE_NAME = "hyperion-screen-capture.log";
 
         /// <summary>
         /// Defines the constants related to the taskbar icon.
@@ -99,12 +95,7 @@ namespace HyperionScreenCap.Config
             /// <summary>
             /// Setup menu option text.
             /// </summary>
-            public const string MENU_TXT_SETUP = "Setup";
-
-            /// <summary>
-            /// Setup menu option text.
-            /// </summary>
-            public const string MENU_TXT_DONATE = "Buy Me a Coffee";
+            public const string MENU_TXT_SETUP = "Settings…";
 
             /// <summary>
             /// Exit menu option text.

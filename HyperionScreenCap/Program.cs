@@ -1,92 +1,58 @@
-﻿using HyperionScreenCap.Config;
+using HyperionScreenCap.Config;
 using log4net;
 using log4net.Config;
 using System;
-using System.Diagnostics;
 using System.IO;
-using System.Linq;
-using System.Net;
+using System.Reflection;
+using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace HyperionScreenCap
 {
     internal static class Program
     {
+        private const string SINGLE_INSTANCE_MUTEX = @"Local\HyperionScreenCap.SingleInstance";
 
         private static ILog LOG;
 
-        static Program()
-        {
-        }
-
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern bool SetProcessDPIAware();
-
-        /// <summary>
-        /// The main entry point for the application.
-        /// </summary>
         [STAThread]
         private static void Main()
         {
             ConfigureLog4Net();
             LOG = LogManager.GetLogger(typeof(Program));
             LOG.Info("**********************************************************");
-            LOG.Info("Application Startup. Logger Initialized.");
+            LOG.Info($"Application startup, version {Helper.UpdateChecker.CurrentVersionText}, {Environment.OSVersion}");
             LOG.Info("**********************************************************");
 
-            // Set DPI awareness
-            SetProcessDPIAware();
-
-            // Check if already running and exit if that's the case
-            if (IsProgramRunning("hyperionscreencap", 0) > 1)
+            using ( var mutex = new Mutex(true, SINGLE_INSTANCE_MUTEX, out bool createdNew) )
             {
-                LOG.Error("Hyperion Screen Capture process already running.");
-                try
+                if ( !createdNew )
                 {
-                    MessageBox.Show("HyperionScreenCap is already running!");
-                    LOG.Info("Exiting application");
-                    Environment.Exit(0);
+                    LOG.Error("Hyperion Screen Capture process already running.");
+                    MessageBox.Show("Hyperion Screen Capture is already running. Look for its icon in the notification area.",
+                        "Hyperion Screen Capture", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
                 }
-                catch (Exception)
-                {
-                    // ignored
-                }
+
+                Application.ThreadException += (sender, e) => LOG.Error("Unhandled UI exception", e.Exception);
+                AppDomain.CurrentDomain.UnhandledException += (sender, e) => LOG.Fatal("Unhandled exception", e.ExceptionObject as Exception);
+
+                SettingsManager.Load();
+                ApplicationConfiguration.Initialize();
+                Theme.Apply(SettingsManager.Settings.Theme);
+
+                Application.Run(new MainForm());
             }
-
-            // Copy settings from previous version
-            SettingsManager.CopySettingsFromPreviousVersion();
-
-            // Migrate legacy settings
-            SettingsManager.MigrateLegacySettings();
-
-            // GitHub API requires TLS 1.2
-            ConfigureSSL();
-
-            MainForm _mainForm = new MainForm();
-            Application.Run(_mainForm);
         }
 
         private static void ConfigureLog4Net()
         {
-            log4net.GlobalContext.Properties["logFilePath"] = MiscUtils.GetLogDirectory() + Path.DirectorySeparatorChar + AppConstants.LOG_FILE_NAME;
-            using ( Stream configStream = MiscUtils.GenerateStreamFromString(Resources.LogConfiguration) )
+            GlobalContext.Properties["logFilePath"] = Path.Combine(MiscUtils.GetLogDirectory(), AppConstants.LOG_FILE_NAME);
+            using ( var configStream = new MemoryStream(Encoding.UTF8.GetBytes(AppResources.LogConfiguration)) )
             {
-                XmlConfigurator.Configure(configStream);
+                XmlConfigurator.Configure(LogManager.GetRepository(Assembly.GetEntryAssembly()), configStream);
             }
-        }
-
-        private static int IsProgramRunning(string name, int runtime)
-        {
-            runtime += Process.GetProcesses().Count(clsProcess => clsProcess.ProcessName.ToLower().Equals(name));
-            return runtime;
-        }
-
-        private static void ConfigureSSL()
-        {
-            // Adding TLS 1.1 & TLS 1.2
-            // See: https://stackoverflow.com/questions/47269609/system-net-securityprotocoltype-tls12-definition-not-found
-            ServicePointManager.Expect100Continue = true;
-            ServicePointManager.SecurityProtocol |= (SecurityProtocolType) (0x300 | 0xc00);
         }
     }
 }

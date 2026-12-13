@@ -1,84 +1,111 @@
-﻿using HyperionScreenCap.Model.GitHub;
 using log4net;
-using RestSharp;
 using System;
-using System.Diagnostics;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Reflection;
-using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace HyperionScreenCap.Helper
 {
-    class UpdateChecker
+    /// <summary>
+    /// Checks the latest GitHub release of the fork.
+    /// </summary>
+    static class UpdateChecker
     {
-        private const string GITHUB_API_BASE_URL = "https://api.github.com";
-        private const string GITHUB_LATEST_RELEASE_GET_URL = "repos/Dranlion/HyperionScreenCap/releases/latest";
-        private const string TAG_NAME_PREFIX = "v";
+        public const string REPOSITORY_URL = "https://github.com/Dranlion/HyperionScreenCap";
+        private const string LATEST_RELEASE_API_URL = "https://api.github.com/repos/Dranlion/HyperionScreenCap/releases/latest";
 
         private static readonly ILog LOG = LogManager.GetLogger(typeof(UpdateChecker));
-        private static readonly Version ZERO_VERSION = new Version(0, 0);
 
-        private RestClient _restClient;
-        public Release LatestRelease { get; private set; }
-
-        public UpdateChecker()
+        public class Release
         {
-            _restClient = new RestClient(GITHUB_API_BASE_URL);
-            RestRequest request = new RestRequest(GITHUB_LATEST_RELEASE_GET_URL, Method.GET);
-            IRestResponse<Release> response = _restClient.Execute<Release>(request);
-            LatestRelease = response.Data;
-        }
+            [JsonPropertyName("tag_name")]
+            public string TagName { get; set; }
 
-        public bool IsUpdateAvailable()
-        {
-            if ( LatestRelease != null )
+            [JsonPropertyName("name")]
+            public string Name { get; set; }
+
+            [JsonPropertyName("body")]
+            public string Body { get; set; }
+
+            [JsonPropertyName("html_url")]
+            public string HtmlUrl { get; set; }
+
+            [JsonPropertyName("published_at")]
+            public DateTime PublishedAt { get; set; }
+
+            public Version Version
             {
-                Version currVer = Assembly.GetExecutingAssembly().GetName().Version;
-                Version newVer;
-                try
+                get
                 {
-                    newVer = new Version(LatestRelease.tag_name.Replace(TAG_NAME_PREFIX, ""));
+                    string text = (TagName ?? "").TrimStart('v', 'V');
+                    int suffix = text.IndexOfAny(new[] { '-', '+' });
+                    if ( suffix >= 0 )
+                        text = text.Substring(0, suffix);
+                    return Version.TryParse(text, out Version version) ? version : new Version(0, 0);
                 }
-                catch ( Exception ex )
-                {
-                    LOG.Error($"Tag name ({LatestRelease.tag_name}) for the latest release has an unexpected format", ex);
-                    newVer = ZERO_VERSION; // Fall back on 0.0
-                }
-                if ( newVer > currVer )
-                    return true;
             }
-            return false;
         }
 
-        public static void StartUpdateCheck(bool isStartupCheck)
+        public static Version CurrentVersion => Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0);
+
+        public static string CurrentVersionText
+        {
+            get
+            {
+                Version version = CurrentVersion;
+                return $"{version.Major}.{version.Minor}.{Math.Max(0, version.Build)}";
+            }
+        }
+
+        public static async Task<Release> GetLatestReleaseAsync()
+        {
+            using ( var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) } )
+            {
+                client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("HyperionScreenCap", CurrentVersionText));
+                client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+                string json = await client.GetStringAsync(LATEST_RELEASE_API_URL).ConfigureAwait(false);
+                return JsonSerializer.Deserialize<Release>(json);
+            }
+        }
+
+        /// <summary>
+        /// Checks for an update in the background and shows the result on the UI thread.
+        /// </summary>
+        /// <param name="isStartupCheck">When true, nothing is shown if there is no update or the check fails.</param>
+        public static async void StartUpdateCheck(bool isStartupCheck, IWin32Window owner = null)
         {
             LOG.Info("Starting update check");
-            UpdateChecker updateChecker = new UpdateChecker();
-            if ( updateChecker.IsUpdateAvailable() )
+            Release latest = null;
+            try
             {
-                Release latestRelease = updateChecker.LatestRelease;
-                StringBuilder bodyBuilder = new StringBuilder();
-                bodyBuilder.Append("New Version: " + latestRelease.tag_name + "\n");
-                bodyBuilder.Append("Release Date: " + latestRelease.published_at + "\n");
-                bodyBuilder.Append("Release Notes:\n" + latestRelease.body + "\n");
-                bodyBuilder.Append("\n");
-                LOG.Info("Update available:\n" + bodyBuilder);
-                bodyBuilder.Append("Would you like to download the update?");
-                DialogResult dialogResult = MessageBox.Show(bodyBuilder.ToString(), "Hyperion Screen Capture Update Available",
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if ( dialogResult == DialogResult.Yes )
-                {
-                    LOG.Info("Starting latest release download");
-                    Process.Start(latestRelease.assets[0].browser_download_url);
-                }
+                latest = await GetLatestReleaseAsync();
             }
-            else
+            catch ( Exception ex )
             {
-                if ( !isStartupCheck )
-                {
-                    MessageBox.Show("No updates available. If you think this is an error, please check your internet connection.",
-                        "Hyperion Screen Capture Update Check", MessageBoxButtons.OK);
-                }
+                LOG.Warn($"Update check failed: {ex.Message}");
+            }
+
+            if ( latest != null && latest.Version > CurrentVersion )
+            {
+                LOG.Info($"Update available: {latest.TagName}");
+                string notes = latest.Body ?? "";
+                if ( notes.Length > 1200 )
+                    notes = notes.Substring(0, 1200) + "…";
+                string message = $"Version {latest.TagName} is available (you have {CurrentVersionText}).\n\n{notes}\n\nOpen the download page?";
+                if ( MessageBox.Show(owner, message, "Hyperion Screen Capture update", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes )
+                    MiscUtils.OpenUrl(latest.HtmlUrl ?? REPOSITORY_URL + "/releases");
+            }
+            else if ( !isStartupCheck )
+            {
+                string message = latest == null
+                    ? "Unable to check for updates. Please check your internet connection."
+                    : $"You have the latest version ({CurrentVersionText}).";
+                MessageBox.Show(owner, message, "Hyperion Screen Capture update", MessageBoxButtons.OK,
+                    latest == null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
             }
         }
     }

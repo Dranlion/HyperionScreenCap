@@ -1,20 +1,24 @@
-﻿using System;
-using System.Diagnostics;
-using System.Security.Principal;
-using Grapevine.Interfaces.Server;
-using Grapevine.Server;
-using Grapevine.Server.Attributes;
-using Grapevine.Shared;
+using HyperionScreenCap.Config;
 using log4net;
+using System;
+using System.Diagnostics;
+using System.Net;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
 
 namespace HyperionScreenCap
 {
+    /// <summary>
+    /// Small HTTP API to control the capture: GET /API?command=ON|OFF|STATE[&amp;force=true]
+    /// </summary>
     class ApiServer
     {
         private static readonly ILog LOG = LogManager.GetLogger(typeof(ApiServer));
 
-        private MainForm _mainForm;
-        private RestServer _server;
+        private readonly MainForm _mainForm;
+        private HttpListener _listener;
+        private Thread _thread;
 
         public ApiServer(MainForm mainForm)
         {
@@ -25,115 +29,114 @@ namespace HyperionScreenCap
         {
             try
             {
+                if ( _listener != null )
+                    return;
+
                 LOG.Info("Checking if ACL URL is reserved");
-                if (!IsAclUrlReserved(hostname, port))
+                if ( !IsAclUrlReserved(hostname, port) )
                 {
                     LOG.Info("ACL URL not reserved. Attempting to reserve.");
                     ReserveAclUrl(hostname, port);
                 }
 
-                if ( _server == null )
-                {
-                    LOG.Info($"Starting API server: {hostname}:{port}");
-                    _server = new RestServer
-                    {
-                        Host = hostname,
-                        Port = port
-                    };
-
-                    var apiRoute = new Route(API);
-                    _server.Router.Register(apiRoute);
-
-                    _server.Start();
-                    LOG.Info("API server started");
-                }
+                LOG.Info($"Starting API server: {hostname}:{port}");
+                var listener = new HttpListener();
+                listener.Prefixes.Add(GetAclUrl(hostname, port));
+                listener.Start();
+                _listener = listener;
+                _thread = new Thread(() => Listen(listener)) { IsBackground = true, Name = "API server" };
+                _thread.Start();
+                LOG.Info("API server started");
             }
             catch ( Exception ex )
             {
                 LOG.Error("Failed to start API server", ex);
+                _listener = null;
             }
         }
 
         public void StopServer()
         {
+            HttpListener listener = _listener;
+            _listener = null;
+            if ( listener == null )
+                return;
             LOG.Info("Stopping API server");
-            _server?.Stop();
+            try { listener.Close(); } catch { }
             LOG.Info("API server stopped");
         }
 
-        public void RestartServer(string hostname, string port)
+        private void Listen(HttpListener listener)
         {
-            LOG.Info("Restarting API server");
-            StopServer();
-            StartServer(hostname, port);
-        }
-
-        /// <summary>
-        /// DO NOT RENAME THIS METHOD. The name is used in the reflection code above.
-        /// </summary>
-        /// <param name="context"></param>
-        /// <returns></returns>
-        [RestRoute(HttpMethod = HttpMethod.GET, PathInfo = "/API")]
-        private IHttpContext API(IHttpContext context)
-        {
-            LOG.Info("API server command received");
-            context.Response.ContentType = ContentType.TEXT;
-            string responseText = "No valid API command received.";
-            string command = context.Request.QueryString["command"] ?? "";
-            string force = context.Request.QueryString["force"] ?? "false";
-
-            if ( !string.IsNullOrEmpty(command) )
+            while ( listener.IsListening )
             {
-                LOG.Info($"Processing API command: {command}");
-                // Only process valid commands
-                if ( command == "ON" || command == "OFF" )
+                HttpListenerContext context;
+                try
                 {
-
-                    // Check for deactivate API between certain times
-                    if ( SettingsManager.ApiExcludedTimesEnabled && force.ToLower() == "false" )
-                    {
-                        if ( (DateTime.Now.TimeOfDay >= SettingsManager.ApiExcludeTimeStart.TimeOfDay &&
-                             DateTime.Now.TimeOfDay <= SettingsManager.ApiExcludeTimeEnd.TimeOfDay) ||
-                            ((SettingsManager.ApiExcludeTimeStart.TimeOfDay > SettingsManager.ApiExcludeTimeEnd.TimeOfDay) &&
-                             ((DateTime.Now.TimeOfDay <= SettingsManager.ApiExcludeTimeStart.TimeOfDay &&
-                               DateTime.Now.TimeOfDay <= SettingsManager.ApiExcludeTimeEnd.TimeOfDay) ||
-                              (DateTime.Now.TimeOfDay >= SettingsManager.ApiExcludeTimeStart.TimeOfDay &&
-                               DateTime.Now.TimeOfDay >= SettingsManager.ApiExcludeTimeEnd.TimeOfDay))) )
-                        {
-                            responseText = "API exclude times enabled and within time range.";
-                            LOG.Info($"Sending response: {responseText}");
-                            context.Response.SendResponse(responseText);
-                            return context;
-                        }
-                    }
-
-                    _mainForm.ToggleCapture((MainForm.CaptureCommand) Enum.Parse(typeof(MainForm.CaptureCommand), command));
-                    responseText = $"API command {command} completed successfully.";
+                    context = listener.GetContext();
+                }
+                catch ( Exception )
+                {
+                    // Listener stopped
+                    return;
                 }
 
-                if ( command == "STATE" )
+                try
                 {
-                    responseText = $"{_mainForm.CaptureEnabled}";
+                    string response = HandleRequest(context.Request);
+                    byte[] body = Encoding.UTF8.GetBytes(response);
+                    context.Response.ContentType = "text/plain; charset=utf-8";
+                    context.Response.ContentLength64 = body.Length;
+                    context.Response.OutputStream.Write(body, 0, body.Length);
+                }
+                catch ( Exception ex )
+                {
+                    LOG.Error("Error while processing an API request", ex);
+                    try { context.Response.StatusCode = 500; } catch { }
+                }
+                finally
+                {
+                    try { context.Response.Close(); } catch { }
                 }
             }
-            else
-            {
-                LOG.Warn("API Command Empty / Invalid");
-            }
-            LOG.Info($"Sending response: {responseText}");
-            context.Response.SendResponse(responseText);
-            return context;
         }
 
-        private string GetAclUrl(string hostname, string port)
+        private string HandleRequest(HttpListenerRequest request)
+        {
+            if ( !string.Equals(request.Url?.AbsolutePath.TrimEnd('/'), "/API", StringComparison.OrdinalIgnoreCase) )
+                return "Unknown path. Use /API?command=ON, OFF or STATE.";
+
+            string command = (request.QueryString["command"] ?? "").ToUpperInvariant();
+            bool force = string.Equals(request.QueryString["force"], "true", StringComparison.OrdinalIgnoreCase);
+            LOG.Info($"API command received: {command}");
+
+            switch ( command )
+            {
+                case "ON":
+                case "OFF":
+                    if ( !force && SettingsManager.Settings.IsInApiExcludedTimeRange(DateTime.Now.TimeOfDay) )
+                        return "API exclude times enabled and within time range.";
+                    _mainForm.ToggleCapture(command == "ON" ? MainForm.CaptureCommand.ON : MainForm.CaptureCommand.OFF);
+                    return $"API command {command} completed successfully.";
+
+                case "STATE":
+                    return _mainForm.CaptureEnabled.ToString();
+
+                default:
+                    LOG.Warn("API command empty or invalid");
+                    return "No valid API command received.";
+            }
+        }
+
+        private static string GetAclUrl(string hostname, string port)
         {
             return "http://" + hostname + ":" + port + "/";
         }
 
-        private bool IsAclUrlReserved(string hostname, string port)
+        private static bool IsAclUrlReserved(string hostname, string port)
         {
             var aclUrl = GetAclUrl(hostname, port);
-            ProcessStartInfo processStartInfo = new ProcessStartInfo
+            var processStartInfo = new ProcessStartInfo
             {
                 FileName = "netsh.exe",
                 CreateNoWindow = true,
@@ -142,46 +145,32 @@ namespace HyperionScreenCap
                 WindowStyle = ProcessWindowStyle.Hidden,
                 RedirectStandardOutput = true
             };
-            LOG.Info($"Starting process: {processStartInfo.FileName} {processStartInfo.Arguments}");
-            var process = Process.Start(processStartInfo);
-            process.WaitForExit();
-            var output = process.StandardOutput.ReadToEnd();
-            /*
-             * Sample output:
-             *
-             * ACL URL Not Reserved:
-             * URL Reservations:
-             * -----------------
-             *
-             * ACL URL Reserved:
-             * URL Reservations:
-             * -----------------
-             *
-             * Reserved URL            : http://+:9191/
-             * User: DOMAIN\user
-             * Listen: Yes
-             * Delegate: No
-             * SDDL: D:(A;;GX;;;S-1-5-21-566402754-1856570991-3730105997-1001)
-             */
-            return output.Contains(aclUrl);
+            using ( Process process = Process.Start(processStartInfo) )
+            {
+                string output = process.StandardOutput.ReadToEnd();
+                process.WaitForExit();
+                return output.Contains(aclUrl);
+            }
         }
 
-        private void ReserveAclUrl(string hostname, string port)
+        private static void ReserveAclUrl(string hostname, string port)
         {
             var aclUrl = GetAclUrl(hostname, port);
             var user = WindowsIdentity.GetCurrent().Name;
-            ProcessStartInfo processStartInfo = new ProcessStartInfo
+            var processStartInfo = new ProcessStartInfo
             {
                 FileName = "netsh.exe",
                 CreateNoWindow = true,
                 UseShellExecute = true,
-                Arguments = $"http add urlacl url={aclUrl} user={user}",
+                Arguments = $"http add urlacl url={aclUrl} user=\"{user}\"",
                 WindowStyle = ProcessWindowStyle.Hidden,
                 Verb = "runas",
             };
             LOG.Info($"Starting elevated process: {processStartInfo.FileName} {processStartInfo.Arguments}");
-            var process = Process.Start(processStartInfo);
-            process.WaitForExit();
+            using ( Process process = Process.Start(processStartInfo) )
+            {
+                process.WaitForExit();
+            }
         }
     }
 }

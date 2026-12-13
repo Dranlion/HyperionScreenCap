@@ -1,4 +1,4 @@
-﻿using HyperionScreenCap.Config;
+using HyperionScreenCap.Config;
 using HyperionScreenCap.Helper;
 using HyperionScreenCap.Model;
 using log4net;
@@ -11,7 +11,7 @@ using System.Windows.Forms;
 
 namespace HyperionScreenCap
 {
-    public partial class MainForm : Form
+    internal class MainForm : Form
     {
         #region Variables
 
@@ -44,6 +44,7 @@ namespace HyperionScreenCap
         private ApiServer _apiServer;
         private NotifyIcon _trayIcon;
         private NotificationUtils _notificationUtils;
+        private SetupForm _setupForm;
 
         private Thread _uiThread;
         private bool _initLock = false;
@@ -64,86 +65,122 @@ namespace HyperionScreenCap
         public MainForm()
         {
             LOG.Info("Instantiating MainForm");
-            InitializeComponent();
+            Text = "Hyperion Screen Capture";
+            Icon = AppResources.HyperionEnabled;
+            ShowInTaskbar = false;
+            FormBorderStyle = FormBorderStyle.None;
+            Opacity = 0;
+            Size = new System.Drawing.Size(1, 1);
+            FormClosing += MainForm_FormClosing;
             _uiThread = Thread.CurrentThread;
-            SettingsManager.LoadSetttings();
-
-            if ( SettingsManager.CheckUpdateOnStartup )
-            {
-                UpdateChecker.StartUpdateCheck(true);
-            }
 
             _trayIcon = new NotifyIcon { Text = AppConstants.TrayIcon.TOOLTIP_CAPTURE_DISABLED };
             _trayIcon.DoubleClick += TrayIcon_DoubleClick;
-            _trayIcon.Icon = Resources.Hyperion_disabled;
+            _trayIcon.Icon = AppResources.HyperionDisabled;
             _notificationUtils = new NotificationUtils(_trayIcon);
             // Add menu to tray icon and show it.
             ContextMenuStrip trayMenuIcons = new ContextMenuStrip();
             trayMenuIcons.ImageScalingSize = SystemInformation.SmallIconSize;
-            trayMenuIcons.Items.Add(AppConstants.TrayIcon.MENU_TXT_START_CAPTURE, Resources.enable_capture.ToBitmap(), TrayIcon_OnCaptureToggleClick);
-            trayMenuIcons.Items.Add(AppConstants.TrayIcon.MENU_TXT_SETUP, Resources.gear.ToBitmap(), TrayIcon_OnSetupClick);
+            trayMenuIcons.Items.Add(AppConstants.TrayIcon.MENU_TXT_START_CAPTURE, AppResources.EnableCapture.ToBitmap(), TrayIcon_OnCaptureToggleClick);
+            trayMenuIcons.Items.Add(AppConstants.TrayIcon.MENU_TXT_SETUP, AppResources.Gear.ToBitmap(), TrayIcon_OnSetupClick);
             trayMenuIcons.Items.Add("-");
-            trayMenuIcons.Items.Add(AppConstants.TrayIcon.MENU_TXT_DONATE, Resources.donate.ToBitmap(), TrayIcon_OnDonateClick);
-            trayMenuIcons.Items.Add("-");
-            trayMenuIcons.Items.Add(AppConstants.TrayIcon.MENU_TXT_EXIT, Resources.cross.ToBitmap(), TrayIcon_OnExitClick);
+            trayMenuIcons.Items.Add(AppConstants.TrayIcon.MENU_TXT_EXIT, AppResources.Cross.ToBitmap(), TrayIcon_OnExitClick);
             _trayIcon.ContextMenuStrip = trayMenuIcons;
             _trayIcon.Visible = true;
 
             LOG.Info("MainForm Instantiated");
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if ( disposing )
+                _trayIcon?.Dispose();
+            base.Dispose(disposing);
+        }
+
         private void MainForm_Shown(object sender, EventArgs e)
         {
             LOG.Info("MainForm Shown");
-            // TODO change the following condition
-            if ( SettingsManager.HyperionTaskConfigurations.Count == 0
-                || SettingsManager.HyperionTaskConfigurations.Count == 1 && SettingsManager.HyperionTaskConfigurations[0].HyperionServers[0].Host.Equals("0.0.0.0") )
-            {
-                LOG.Info("Saved settings not available. Prompting to configure app.");
-                MessageBox.Show("No configuration found, please setup in the next window.");
-                ShowSetupFrom();
-            }
-            else
-            {
-                Init();
-            }
 
             // Register various event handlers
             SystemEvents.PowerModeChanged += PowerModeChanged;
             SystemEvents.SessionSwitch += SessionSwitched;
             SystemEvents.DisplaySettingsChanged += DisplaySettingsChanged;
+
+            if ( !IsConfigured() )
+            {
+                LOG.Info("No usable configuration. Opening the settings window.");
+                ShowSetupFrom();
+            }
+            Init();
+
+            if ( SettingsManager.Settings.CheckUpdateOnStartup )
+            {
+                UpdateChecker.StartUpdateCheck(true);
+            }
         }
 
-        public void Init(bool reInit = false, bool forceOn = false)
+        /// <summary>
+        /// true when at least one enabled capture has a server to send to.
+        /// </summary>
+        private static bool IsConfigured()
         {
-            LOG.Info($"Initialization requested with parameters reInit={reInit}, forceOn={forceOn}");
+            return SettingsManager.Settings.HyperionTaskConfigurations.Exists(task => task.Enabled
+                && task.HyperionServers.Exists(server => !string.IsNullOrWhiteSpace(server.Host) && server.Host != "0.0.0.0"));
+        }
+
+        /// <summary>
+        /// Saves new settings and applies them: running captures are restarted, the API server too.
+        /// </summary>
+        /// <param name="startCapture">Start the capture even if it is stopped.</param>
+        public void ApplySettings(AppSettings settings, bool startCapture = false)
+        {
+            bool wasConfigured = IsConfigured();
+            SettingsManager.Save(settings);
+            // Restart a running capture; start it for a first configuration if it should run automatically
+            bool restartCapture = startCapture || CaptureEnabled || (!wasConfigured && settings.CaptureOnStartup && IsConfigured());
+            new Thread(() =>
+            {
+                WaitForToggleCompletion();
+                if ( CaptureEnabled )
+                {
+                    ToggleCapture(CaptureCommand.OFF);
+                    WaitForToggleCompletion();
+                }
+                if ( restartCapture )
+                    ToggleCapture(CaptureCommand.ON);
+                RestartApiServer();
+            }) { IsBackground = true, Name = "Apply settings" }.Start();
+        }
+
+        private void RestartApiServer()
+        {
+            _apiServer?.StopServer(); // Always stop current server before starting again
+            _apiServer = null;
+            if ( SettingsManager.Settings.ApiEnabled )
+            {
+                _apiServer = new ApiServer(this);
+                _apiServer.StartServer("+", SettingsManager.Settings.ApiPort.ToString());
+            }
+        }
+
+        public void Init()
+        {
+            LOG.Info("Initialization requested");
             if ( _initLock )
             {
                 LOG.Info("Initialization already in progress. Ignoring request.");
                 return;
             }
             _initLock = true;
-            LOG.Info("Initialization lock set");
 
-            // Stop current capture first on reinit
-            if ( reInit )
-            {
-                ToggleCapture(CaptureCommand.OFF, false, false);
-            }
-
-            if ( SettingsManager.CaptureOnStartup || forceOn )
+            if ( SettingsManager.Settings.CaptureOnStartup && IsConfigured() )
             {
                 ToggleCapture(CaptureCommand.ON);
             }
-
-            _apiServer?.StopServer(); // Always stop current server before starting again
-            if ( SettingsManager.ApiEnabled )
-            {
-                _apiServer = new ApiServer(this);
-                _apiServer.StartServer("+", SettingsManager.ApiPort.ToString());
-            }
+            new Thread(RestartApiServer) { IsBackground = true, Name = "Start API server" }.Start();
 
             _initLock = false;
-            LOG.Info("Initialization lock unset");
         }
 
         private void TrayIcon_DoubleClick(object sender, EventArgs e)
@@ -213,23 +250,23 @@ namespace HyperionScreenCap
                 switch ( command )
                 {
                     case CaptureCommand.ON:
-                        _trayIcon.Icon = Resources.Hyperion_enabled;
+                        _trayIcon.Icon = AppResources.HyperionEnabled;
                         _trayIcon.Text = AppConstants.TrayIcon.TOOLTIP_CAPTURE_ENABLED;
                         Invoke(new Action(() =>
                         {
                             GetCaptureToggleTrayMenuItem().Text = AppConstants.TrayIcon.MENU_TXT_STOP_CAPTURE;
-                            GetCaptureToggleTrayMenuItem().Image = Resources.disable_capture.ToBitmap();
+                            GetCaptureToggleTrayMenuItem().Image = AppResources.DisableCapture.ToBitmap();
                         }));
                         EnableCapture();
                         break;
 
                     case CaptureCommand.OFF:
-                        _trayIcon.Icon = Resources.Hyperion_disabled;
+                        _trayIcon.Icon = AppResources.HyperionDisabled;
                         _trayIcon.Text = AppConstants.TrayIcon.TOOLTIP_CAPTURE_DISABLED;
                         Invoke(new Action(() =>
                         {
                             GetCaptureToggleTrayMenuItem().Text = AppConstants.TrayIcon.MENU_TXT_START_CAPTURE;
-                            GetCaptureToggleTrayMenuItem().Image = Resources.enable_capture.ToBitmap();
+                            GetCaptureToggleTrayMenuItem().Image = AppResources.EnableCapture.ToBitmap();
                         }));
                         DisableCapture();
                         break;
@@ -267,7 +304,8 @@ namespace HyperionScreenCap
                 _hyperionTasks.Clear();
             }
 
-            if (!SettingsManager.HyperionTaskConfigurations.Exists(config => config.Enabled))
+            List<HyperionTaskConfiguration> configurations = SettingsManager.Settings.HyperionTaskConfigurations;
+            if ( !configurations.Exists(config => config.Enabled) )
             {
                 LOG.Info("Cannot start capture: No hyperion task configuration is enabled");
                 _notificationUtils.Error("Cannot start capture: No capture task enabled");
@@ -275,8 +313,8 @@ namespace HyperionScreenCap
                 return;
             }
 
-            LOG.Info($"Enabling {SettingsManager.HyperionTaskConfigurations.Count} screen capture(s)");
-            foreach ( HyperionTaskConfiguration configuration in SettingsManager.HyperionTaskConfigurations)
+            LOG.Info($"Enabling {configurations.Count} screen capture(s)");
+            foreach ( HyperionTaskConfiguration configuration in configurations )
             {
                 if (configuration.Enabled)
                 {
@@ -316,7 +354,7 @@ namespace HyperionScreenCap
             LOG.Info($"Disabled {tasks.Count} screen capture(s)");
         }
 
-        private List<HyperionTask> GetHyperionTasksSnapshot()
+        public List<HyperionTask> GetHyperionTasksSnapshot()
         {
             lock ( _hyperionTasks )
             {
@@ -351,25 +389,42 @@ namespace HyperionScreenCap
             }
         }
 
-        private void TrayIcon_OnDonateClick(object sender, EventArgs e)
-        {
-            MiscUtils.ShowDonatePage();
-        }
-
         private void TrayIcon_OnSetupClick(object sender, EventArgs e)
         {
             ShowSetupFrom();
         }
 
-        private void ShowSetupFrom()
+        public void ShowSetupFrom()
         {
+            if ( _setupForm != null && !_setupForm.IsDisposed )
+            {
+                if ( _setupForm.WindowState == FormWindowState.Minimized )
+                    _setupForm.WindowState = FormWindowState.Normal;
+                _setupForm.Activate();
+                return;
+            }
             LOG.Info("Loading SetupForm");
-            SetupForm setupForm = new SetupForm(this);
-            setupForm.Show();
+            _setupForm = new SetupForm(this);
+            _setupForm.FormClosed += (sender, e) => _setupForm = null;
+            _setupForm.Show();
+            _setupForm.Activate();
         }
 
         private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
         {
+            Cleanup();
+        }
+
+        private bool _cleanedUp;
+
+        /// <summary>
+        /// Stops everything before exiting. Safe to call more than once.
+        /// </summary>
+        private void Cleanup()
+        {
+            if ( _cleanedUp )
+                return;
+            _cleanedUp = true;
             LOG.Info("Initiating cleanup");
             // Unregister various event handlers
             SystemEvents.PowerModeChanged -= PowerModeChanged;
@@ -385,9 +440,9 @@ namespace HyperionScreenCap
             {
                 _trayIcon.Visible = false;
             }
-            if ( SettingsManager.ApiEnabled )
-                _apiServer.StopServer();
-            ToggleCapture(CaptureCommand.OFF, false, false);
+            _apiServer?.StopServer();
+            // Not through ToggleCapture: it may need this (UI) thread
+            DisableCapture();
             LOG.Info("**********************************************************");
             LOG.Info("Exit cleanup complete. Application normal shutdown.");
             LOG.Info("**********************************************************");
@@ -396,14 +451,20 @@ namespace HyperionScreenCap
         private void TrayIcon_OnExitClick(object sender, EventArgs e)
         {
             LOG.Info("Clicked exit taskbar menu option");
+            _setupForm?.Close();
+            Cleanup();
             Application.Exit();
         }
 
-        protected override void OnLoad(EventArgs e)
+        protected override void SetVisibleCore(bool value)
         {
-            Visible = false; // Hide form window.
-            ShowInTaskbar = false; // Remove from taskbar.
-            base.OnLoad(e);
+            // This window only hosts the tray icon and receives the system messages: never show it.
+            if ( !IsHandleCreated )
+            {
+                CreateHandle();
+                MainForm_Shown(this, EventArgs.Empty);
+            }
+            base.SetVisibleCore(false);
         }
 
         #region PowerMode & SessionSwitch Events
@@ -423,14 +484,14 @@ namespace HyperionScreenCap
             switch ( powerMode.Mode )
             {
                 case PowerModes.Resume:
-                    if ( SettingsManager.PauseOnSystemSuspend )
+                    if ( SettingsManager.Settings.PauseOnSystemSuspend )
                         ResumeCapture();
                     else
                         RequestReinitAllTasks(); // The capture objects don't survive a sleep
                     break;
 
                 case PowerModes.Suspend:
-                    if ( SettingsManager.PauseOnSystemSuspend )
+                    if ( SettingsManager.Settings.PauseOnSystemSuspend )
                         SuspendCapture();
                     break;
             }
@@ -443,7 +504,7 @@ namespace HyperionScreenCap
             {
                 case SessionSwitchReason.SessionUnlock:
                 case SessionSwitchReason.ConsoleConnect:
-                    if ( SettingsManager.PauseOnUserSwitch )
+                    if ( SettingsManager.Settings.PauseOnUserSwitch )
                         ResumeCapture();
                     else
                         RequestReinitAllTasks();
@@ -451,7 +512,7 @@ namespace HyperionScreenCap
 
                 case SessionSwitchReason.SessionLock:
                 case SessionSwitchReason.ConsoleDisconnect:
-                    if ( SettingsManager.PauseOnUserSwitch )
+                    if ( SettingsManager.Settings.PauseOnUserSwitch )
                         SuspendCapture();
                     break;
             }
@@ -469,7 +530,7 @@ namespace HyperionScreenCap
         {
             // 0 = off, 1 = on, 2 = dimmed
             LOG.Info($"Display state changed: {state}");
-            if ( !SettingsManager.PauseOnSystemSuspend )
+            if ( !SettingsManager.Settings.PauseOnSystemSuspend )
                 return;
             if ( state == 0 )
                 SuspendCapture();

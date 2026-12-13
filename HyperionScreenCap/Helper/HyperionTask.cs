@@ -1,10 +1,12 @@
-﻿using HyperionScreenCap.Capture;
+using HyperionScreenCap.Capture;
 using HyperionScreenCap.Config;
 using HyperionScreenCap.Model;
 using HyperionScreenCap.Networking;
 using log4net;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 
 namespace HyperionScreenCap.Helper
@@ -16,6 +18,24 @@ namespace HyperionScreenCap.Helper
     /// </summary>
     class HyperionTask
     {
+        public enum TaskState
+        {
+            Starting,
+            WaitingForServer,
+            Capturing,
+            Retrying,
+            Stopped
+        }
+
+        public struct ServerState
+        {
+            public string Name;
+            public bool Connected;
+        }
+
+        private const int PREVIEW_INTERVAL_MILLIS = 150;
+        private const int PREVIEW_REQUEST_LIFETIME_MILLIS = 2000;
+
         private static readonly ILog LOG = LogManager.GetLogger(typeof(HyperionTask));
 
         private readonly HyperionTaskConfiguration _configuration;
@@ -28,7 +48,62 @@ namespace HyperionScreenCap.Helper
         private bool _debugFrameSaved;
         private Thread _captureThread;
 
+        // Status shown in the user interface
+        private volatile TaskState _state = TaskState.Stopped;
+        private volatile string _lastError;
+        private double _framesPerSecond;
+        private int _framesInWindow;
+        private readonly Stopwatch _fpsWindow = new Stopwatch();
+
+        // Live preview: only copied while the user interface asks for it
+        private readonly object _previewLock = new object();
+        private long _previewRequestedAt = long.MinValue;
+        private long _previewCopiedAt = long.MinValue;
+        private byte[] _previewFrame;
+        private int _previewWidth;
+        private int _previewHeight;
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+
         public bool CaptureEnabled { get { return _captureEnabled; } }
+        public string Id => _configuration.Id;
+        public HyperionTaskConfiguration Configuration => _configuration;
+        public TaskState State => _state;
+        public string LastError => _lastError;
+        public double FramesPerSecond => Volatile.Read(ref _framesPerSecond);
+        public string MonitorName { get; private set; }
+        public int CaptureWidth { get; private set; }
+        public int CaptureHeight { get; private set; }
+        public bool UsesGpuDownscale { get; private set; }
+
+        public List<ServerState> GetServerStates()
+        {
+            HyperionClient[] clients;
+            lock ( _hyperionClients )
+            {
+                clients = _hyperionClients.ToArray();
+            }
+            if ( clients.Length == 0 )
+            {
+                return _configuration.HyperionServers.Select(server => new ServerState { Name = server.ToString(), Connected = false }).ToList();
+            }
+            return clients.Select(client => new ServerState { Name = client.Endpoint, Connected = client.IsConnected() }).ToList();
+        }
+
+        /// <summary>
+        /// Returns a copy of the last frame sent, and keeps copying frames for the next seconds.
+        /// Call it periodically while a preview is displayed.
+        /// </summary>
+        public bool TryGetPreview(out byte[] rgb, out int width, out int height)
+        {
+            lock ( _previewLock )
+            {
+                _previewRequestedAt = _clock.ElapsedMilliseconds;
+                rgb = _previewFrame;
+                width = _previewWidth;
+                height = _previewHeight;
+                return rgb != null;
+            }
+        }
 
         public HyperionTask(HyperionTaskConfiguration configuration, NotificationUtils notificationUtils)
         {
@@ -59,7 +134,8 @@ namespace HyperionScreenCap.Helper
                 LOG.Info($"{this}: Initializing screen capture");
                 _debugFrameSaved = false;
                 _screenCapture.Initialize();
-                LOG.Info($"{this}: Screen capture initialized");
+                MonitorName = _screenCapture.MonitorName;
+                LOG.Info($"{this}: Screen capture initialized on {MonitorName}");
             }
             catch ( Exception )
             {
@@ -82,40 +158,33 @@ namespace HyperionScreenCap.Helper
 
         private void InstantiateHyperionClients()
         {
-            foreach ( HyperionServer server in _configuration.HyperionServers )
+            lock ( _hyperionClients )
             {
-                switch ( server.Protocol )
+                foreach ( HyperionServer server in _configuration.HyperionServers )
                 {
-                    case HyperionServerProtocol.PROTOCOL_BUFFERS:
-                        _hyperionClients.Add(new ProtoClient(server.Host, server.Port, server.Priority, server.MessageDuration));
-                        break;
+                    switch ( server.Protocol )
+                    {
+                        case HyperionServerProtocol.PROTOCOL_BUFFERS:
+                            _hyperionClients.Add(new ProtoClient(server.Host, server.Port, server.Priority, server.MessageDuration));
+                            break;
 
-                    case HyperionServerProtocol.FLAT_BUFFERS:
-                        _hyperionClients.Add(new FbsClinet(server.Host, server.Port, server.Priority, server.MessageDuration));
-                        break;
+                        case HyperionServerProtocol.FLAT_BUFFERS:
+                            _hyperionClients.Add(new FbsClient(server.Host, server.Port, server.Priority, server.MessageDuration));
+                            break;
 
-                    default:
-                        throw new NotImplementedException($"Hyperion server protocol {server.Protocol} is not supported yet");
+                        default:
+                            throw new NotImplementedException($"Hyperion server protocol {server.Protocol} is not supported yet");
+                    }
                 }
             }
         }
 
         private IScreenCapture InstantiateScreenCapture()
         {
-            switch ( _configuration.CaptureMethod )
-            {
-                case CaptureMethod.DX9:
-                    return new DX9ScreenCapture(_configuration.Dx9MonitorIndex, _configuration.Dx9CaptureWidth, _configuration.Dx9CaptureHeight,
-                        _configuration.Dx9CaptureInterval);
-
-                case CaptureMethod.DX11:
-                    return new DX11ScreenCapture(_configuration.Dx11AdapterIndex, _configuration.Dx11MonitorIndex, _configuration.Dx11MonitorDevicePath,
-                        _configuration.Dx11ImageScalingFactor, _configuration.Dx11MaxFps, _configuration.Dx11FrameCaptureTimeout,
-                        _configuration.Dx11GpuDownscale);
-
-                default:
-                    throw new NotImplementedException($"The capture method {_configuration.CaptureMethod} is not supported yet");
-            }
+            // DirectX 9 was removed in 3.0: old configurations are converted to DirectX 11 when loaded
+            return new DX11ScreenCapture(_configuration.Dx11AdapterIndex, _configuration.Dx11MonitorIndex, _configuration.Dx11MonitorDevicePath,
+                _configuration.Dx11ImageScalingFactor, _configuration.Dx11MaxFps, _configuration.Dx11FrameCaptureTimeout,
+                _configuration.Dx11GpuDownscale);
         }
 
         private void DisconnectHyperionClients()
@@ -169,7 +238,12 @@ namespace HyperionScreenCap.Helper
         {
             int width = _screenCapture.CaptureWidth;
             int height = _screenCapture.CaptureHeight;
+            CaptureWidth = width;
+            CaptureHeight = height;
+            UsesGpuDownscale = _screenCapture.UsesGpuDownscale;
             SaveDebugFrame(imageData, width, height);
+            UpdateFrameRate();
+            UpdatePreview(imageData, width, height);
             foreach ( HyperionClient hyperionClient in _hyperionClients )
             {
                 if ( !hyperionClient.IsConnected() )
@@ -184,33 +258,63 @@ namespace HyperionScreenCap.Helper
                 }
             }
 
-            // Uncomment the following to enable debugging
-            // MiscUtils.SaveRGBArrayToImageFile(imageData, width, height, AppConstants.DEBUG_IMAGE_FILE_NAME);
+        }
+
+        private void UpdateFrameRate()
+        {
+            if ( !_fpsWindow.IsRunning )
+                _fpsWindow.Start();
+            _framesInWindow++;
+            long elapsed = _fpsWindow.ElapsedMilliseconds;
+            if ( elapsed >= 1000 )
+            {
+                Volatile.Write(ref _framesPerSecond, _framesInWindow * 1000.0 / elapsed);
+                _framesInWindow = 0;
+                _fpsWindow.Restart();
+            }
+        }
+
+        private void ResetFrameRate()
+        {
+            _framesInWindow = 0;
+            _fpsWindow.Reset();
+            Volatile.Write(ref _framesPerSecond, 0);
+        }
+
+        private void UpdatePreview(byte[] imageData, int width, int height)
+        {
+            long now = _clock.ElapsedMilliseconds;
+            lock ( _previewLock )
+            {
+                if ( now - _previewRequestedAt > PREVIEW_REQUEST_LIFETIME_MILLIS || now - _previewCopiedAt < PREVIEW_INTERVAL_MILLIS )
+                    return;
+                int length = width * height * 3;
+                if ( imageData.Length < length )
+                    return;
+                // A new array each time: the user interface may still be reading the previous one
+                var copy = new byte[length];
+                Buffer.BlockCopy(imageData, 0, copy, 0, length);
+                _previewFrame = copy;
+                _previewWidth = width;
+                _previewHeight = height;
+                _previewCopiedAt = now;
+            }
         }
 
         /// <summary>
-        /// Saves the first frame after each initialization next to the logs, to check what is sent to Hyperion.
+        /// Logs the brightness of the first frame after each initialization, to spot black captures.
         /// </summary>
         private void SaveDebugFrame(byte[] imageData, int width, int height)
         {
             if ( _debugFrameSaved )
                 return;
             _debugFrameSaved = true;
-            try
-            {
-                string fileName = System.IO.Path.Combine(MiscUtils.GetLogDirectory(), $"capture-{_configuration.Id}.png");
-                MiscUtils.SaveRGBArrayToImageFile(imageData, width, height, fileName);
-
-                long sum = 0;
-                foreach ( byte value in imageData )
-                    sum += value;
-                double average = imageData.Length == 0 ? 0 : (double) sum / imageData.Length;
-                LOG.Info($"{this}: First frame {width}×{height} saved to {fileName}, average brightness {average:0.0}/255");
-            }
-            catch ( Exception ex )
-            {
-                LOG.Warn($"{this}: Unable to save the debug frame", ex);
-            }
+            int length = Math.Min(imageData.Length, width * height * 3);
+            long sum = 0;
+            for ( int i = 0; i < length; i++ )
+                sum += imageData[i];
+            double average = length == 0 ? 0 : (double) sum / length;
+            LOG.Info($"{this}: First frame {width}×{height}, GPU downscale {_screenCapture.UsesGpuDownscale}, average brightness {average:0.0}/255");
         }
 
         private void CaptureLoop()
@@ -232,11 +336,14 @@ namespace HyperionScreenCap.Helper
                     if ( !ConnectHyperionClients() )
                     {
                         // No server reachable: don't capture for nothing
+                        _state = TaskState.WaitingForServer;
+                        ResetFrameRate();
                         InterruptibleSleep(AppConstants.NO_SERVER_POLL_INTERVAL_MILLIS);
                         continue;
                     }
 
                     EnsureScreenCapture();
+                    _state = TaskState.Capturing;
                     byte[] imageData = _screenCapture.Capture();
                     if ( imageData != null )
                         TransmitFrame(imageData);
@@ -249,11 +356,15 @@ namespace HyperionScreenCap.Helper
                             _notificationUtils.Info("Screen capture resumed");
                         captureFailures = 0;
                         failureNotified = false;
+                        _lastError = null;
                     }
                 }
                 catch ( Exception ex )
                 {
                     captureFailures++;
+                    _state = TaskState.Retrying;
+                    _lastError = ex.Message;
+                    ResetFrameRate();
                     if ( ex is CaptureReinitRequiredException )
                         LOG.Info($"{this}: Screen capture must be re-initialized (failure {captureFailures}): {ex.Message}");
                     else
@@ -305,6 +416,8 @@ namespace HyperionScreenCap.Helper
             {
                 DisposeScreenCapture();
                 DisconnectHyperionClients();
+                _state = TaskState.Stopped;
+                ResetFrameRate();
             }
             LOG.Info($"{this}: Screen Capture finished");
         }
@@ -313,6 +426,7 @@ namespace HyperionScreenCap.Helper
         {
             LOG.Info($"{this}: Enabling screen capture");
             _captureEnabled = true;
+            _state = TaskState.Starting;
             _captureThread = new Thread(RunCapture) { IsBackground = true, Name = $"Capture {_configuration.Id}" };
             _captureThread.Start();
         }

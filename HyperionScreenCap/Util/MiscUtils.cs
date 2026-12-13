@@ -1,68 +1,88 @@
-﻿using System;
+using HyperionScreenCap.Config;
+using log4net;
+using System;
+using System.Diagnostics;
 using System.Drawing;
-using System.IO;
-using System.Windows.Forms;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 
 namespace HyperionScreenCap
 {
     static class MiscUtils
     {
+        private static readonly ILog LOG = LogManager.GetLogger(typeof(MiscUtils));
 
         /// <summary>
-        /// Converts an RGB byte array to a PNG image. Can be used for debugging if capture was successful.
+        /// Converts a packed RGB array into a bitmap.
         /// </summary>
-        /// <param name="rgbData">An array of r-g-b components for each pixel in the image.</param>
-        /// <param name="imageWidth">The width of the image.</param>
-        /// <param name="imageHeight">The height of the image.</param>
-        /// <param name="filename">Name of the imgae file written to disk.</param>
-        public static void SaveRGBArrayToImageFile(byte[] rgbData, int imageWidth, int imageHeight, string filename)
+        public static Bitmap RgbArrayToBitmap(byte[] rgbData, int width, int height)
         {
-            Bitmap pic = new Bitmap(imageWidth, imageHeight, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-
-            int i = 0;
-            for ( int y = 0; y < imageHeight; y++ )
+            var bitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+            BitmapData data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+            try
             {
-                for ( int x = 0; x < imageWidth; x++ )
+                byte[] row = new byte[width * 3];
+                for ( int y = 0; y < height; y++ )
                 {
-                    Color color = Color.FromArgb(rgbData[i++], rgbData[i++], rgbData[i++]);
-                    pic.SetPixel(x, y, color);
+                    int source = y * width * 3;
+                    // GDI+ stores 24 bpp pixels as BGR
+                    for ( int x = 0; x < width * 3; x += 3 )
+                    {
+                        row[x] = rgbData[source + x + 2];
+                        row[x + 1] = rgbData[source + x + 1];
+                        row[x + 2] = rgbData[source + x];
+                    }
+                    Marshal.Copy(row, 0, IntPtr.Add(data.Scan0, y * data.Stride), row.Length);
                 }
             }
-
-            pic.Save(filename);
-            pic.Dispose();
+            finally
+            {
+                bitmap.UnlockBits(data);
+            }
+            return bitmap;
         }
 
         /// <summary>
-        /// Gets a Memory Stream for the provided string.
+        /// Saves a packed RGB array as a PNG image. Used to check what is sent to Hyperion.
         /// </summary>
-        /// <param name="aString">String for which the stream is needed.</param>
-        /// <returns></returns>
-        public static Stream GenerateStreamFromString(string aString)
+        public static void SaveRGBArrayToImageFile(byte[] rgbData, int imageWidth, int imageHeight, string filename)
         {
-            MemoryStream stream = new MemoryStream();
-            StreamWriter writer = new StreamWriter(stream);
-            writer.Write(aString);
-            writer.Flush();
-            stream.Position = 0;
-            return stream;
+            using ( Bitmap bitmap = RgbArrayToBitmap(rgbData, imageWidth, imageHeight) )
+            {
+                bitmap.Save(filename, ImageFormat.Png);
+            }
         }
 
         /// <summary>
         /// Returns the path to the directory where the log file is saved.
         /// </summary>
-        /// <returns></returns>
         public static string GetLogDirectory()
         {
-            return Application.LocalUserAppDataPath;
+            return SettingsManager.LogDirectory;
         }
 
-        /// <summary>
-        /// Opens the donation page in the default browser.
-        /// </summary>
-        public static void ShowDonatePage()
+        public static void OpenUrl(string url)
         {
-            System.Diagnostics.Process.Start("http://paypal.me/sabaat");
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch ( Exception ex )
+            {
+                LOG.Warn($"Unable to open {url}", ex);
+            }
+        }
+
+        public static void OpenFolder(string path)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true });
+            }
+            catch ( Exception ex )
+            {
+                LOG.Warn($"Unable to open {path}", ex);
+            }
         }
     }
 }

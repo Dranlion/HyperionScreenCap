@@ -169,19 +169,22 @@ namespace HyperionScreenCap.Networking
             }
         }
 
-        protected void sendMessageSize(int size)
+        /// <summary>
+        /// Sends a complete message (size header included) in a single write.
+        /// </summary>
+        protected void WriteMessage(byte[] buffer, int length)
         {
-            var header = new byte[4];
-            header[0] = (byte) ((size >> 24) & 0xFF);
-            header[1] = (byte) ((size >> 16) & 0xFF);
-            header[2] = (byte) ((size >> 8) & 0xFF);
-            header[3] = (byte) (size & 0xFF);
-            _stream.Write(header, 0, header.Length);
+            _stream.Write(buffer, 0, length);
         }
 
         protected abstract void SendImageDataMessage(byte[] pixeldata, int width, int height);
 
         protected abstract void SendClearPriorityMessage();
+
+        /// <summary>
+        /// Server address, e.g. "192.168.1.10:19400".
+        /// </summary>
+        public string Endpoint => $"{_host}:{_port}";
 
         public abstract override String ToString();
     }

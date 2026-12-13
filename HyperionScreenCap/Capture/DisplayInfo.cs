@@ -1,5 +1,5 @@
 using log4net;
-using SharpDX.DXGI;
+using Vortice.DXGI;
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -21,6 +21,11 @@ namespace HyperionScreenCap.Capture
         public string DevicePath { get; set; }
         public int Width { get; set; }
         public int Height { get; set; }
+
+        /// <summary>
+        /// Monitor name without the adapter, e.g. "DELL U2723QE".
+        /// </summary>
+        public string ShortName => string.IsNullOrEmpty(FriendlyName) ? GdiDeviceName : FriendlyName;
 
         public string DisplayName
         {
@@ -49,32 +54,29 @@ namespace HyperionScreenCap.Capture
             var monitors = new List<MonitorInfo>();
             Dictionary<string, TargetName> targetNames = GetTargetNamesByGdiName();
 
-            using ( var factory = new Factory1() )
+            using ( IDXGIFactory1 factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>() )
             {
-                int adapterCount = factory.GetAdapterCount1();
-                for ( int adapterIndex = 0; adapterIndex < adapterCount; adapterIndex++ )
+                for ( uint adapterIndex = 0; factory.EnumAdapters1(adapterIndex, out IDXGIAdapter1 adapter).Success; adapterIndex++ )
                 {
-                    using ( Adapter1 adapter = factory.GetAdapter1(adapterIndex) )
+                    using ( adapter )
                     {
-                        string adapterName = adapter.Description1.Description.Trim();
-                        int outputCount = adapter.GetOutputCount();
-                        for ( int monitorIndex = 0; monitorIndex < outputCount; monitorIndex++ )
+                        string adapterName = adapter.Description1.Description?.Trim() ?? "";
+                        for ( uint monitorIndex = 0; adapter.EnumOutputs(monitorIndex, out IDXGIOutput output).Success; monitorIndex++ )
                         {
-                            using ( Output output = adapter.GetOutput(monitorIndex) )
+                            using ( output )
                             {
-                                var description = output.Description;
-                                var bounds = description.DesktopBounds;
+                                OutputDescription description = output.Description;
+                                var bounds = description.DesktopCoordinates;
                                 var monitor = new MonitorInfo
                                 {
-                                    AdapterIndex = adapterIndex,
-                                    MonitorIndex = monitorIndex,
+                                    AdapterIndex = (int) adapterIndex,
+                                    MonitorIndex = (int) monitorIndex,
                                     AdapterName = adapterName,
                                     GdiDeviceName = description.DeviceName,
                                     Width = bounds.Right - bounds.Left,
                                     Height = bounds.Bottom - bounds.Top
                                 };
-                                TargetName target;
-                                if ( description.DeviceName != null && targetNames.TryGetValue(description.DeviceName, out target) )
+                                if ( description.DeviceName != null && targetNames.TryGetValue(description.DeviceName, out TargetName target) )
                                 {
                                     monitor.FriendlyName = target.FriendlyName;
                                     monitor.DevicePath = target.DevicePath;
@@ -96,6 +98,19 @@ namespace HyperionScreenCap.Capture
             foreach ( MonitorInfo monitor in EnumerateMonitors() )
             {
                 if ( string.Equals(monitor.DevicePath, devicePath, StringComparison.OrdinalIgnoreCase) )
+                    return monitor;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Finds the monitor at the given DXGI position. Returns null if there is none.
+        /// </summary>
+        public static MonitorInfo FindByIndex(int adapterIndex, int monitorIndex)
+        {
+            foreach ( MonitorInfo monitor in EnumerateMonitors() )
+            {
+                if ( monitor.AdapterIndex == adapterIndex && monitor.MonitorIndex == monitorIndex )
                     return monitor;
             }
             return null;

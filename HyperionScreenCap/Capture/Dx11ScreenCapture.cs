@@ -1,18 +1,21 @@
 using HyperionScreenCap.Capture;
 using log4net;
-using SharpDX;
-using SharpDX.D3DCompiler;
-using SharpDX.Direct3D11;
-using SharpDX.DXGI;
+using SharpGen.Runtime;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Vortice.D3DCompiler;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
 
 namespace HyperionScreenCap
 {
+    /// <summary>
+    /// Captures a monitor with the DXGI desktop duplication API and downscales it on the GPU.
+    /// </summary>
     class DX11ScreenCapture : IScreenCapture
     {
         private static readonly ILog LOG = LogManager.GetLogger(typeof(DX11ScreenCapture));
@@ -22,6 +25,7 @@ namespace HyperionScreenCap
         /// copy of the screen (with its mip chain) in video memory.
         /// </summary>
         private const string DOWNSCALE_SHADER = @"
+#define FACTOR __FACTOR__
 Texture2D<float4> Src : register(t0);
 RWTexture2D<float4> Dst : register(u0);
 
@@ -48,6 +52,14 @@ void main(uint3 id : SV_DispatchThreadID)
         private static readonly object SHADER_CACHE_LOCK = new object();
         private static readonly Dictionary<int, byte[]> SHADER_CACHE = new Dictionary<int, byte[]>();
 
+        private static readonly FeatureLevel[] FEATURE_LEVELS =
+        {
+            FeatureLevel.Level_11_1,
+            FeatureLevel.Level_11_0,
+            FeatureLevel.Level_10_1,
+            FeatureLevel.Level_10_0
+        };
+
         private readonly int _adapterIndex;
         private readonly int _monitorIndex;
         private readonly string _monitorDevicePath;
@@ -56,12 +68,13 @@ void main(uint3 id : SV_DispatchThreadID)
         private readonly int _frameCaptureTimeout;
         private readonly bool _gpuDownscaleAllowed;
 
-        private Factory1 _factory;
-        private Adapter1 _adapter;
-        private Output _output;
-        private Output1 _output1;
-        private SharpDX.Direct3D11.Device _device;
-        private OutputDuplication _duplicatedOutput;
+        private IDXGIFactory1 _factory;
+        private IDXGIAdapter1 _adapter;
+        private IDXGIOutput _output;
+        private IDXGIOutput1 _output1;
+        private ID3D11Device _device;
+        private ID3D11DeviceContext _context;
+        private IDXGIOutputDuplication _duplicatedOutput;
 
         // Resources are created on the first frame, once the real size of the desktop image is known.
         private bool _resourcesCreated;
@@ -69,19 +82,18 @@ void main(uint3 id : SV_DispatchThreadID)
         private int _width;
         private int _height;
         private int _scalingFactorLog2;
-        private Texture2D _stagingTexture;
+        private ID3D11Texture2D _stagingTexture;
         private bool _stagingIsBgra;
 
         // GPU downscale path
-        private ComputeShader _downscaleShader;
-        private Texture2D _downscaledTexture;
-        private UnorderedAccessView _downscaledView;
+        private ID3D11ComputeShader _downscaleShader;
+        private ID3D11Texture2D _downscaledTexture;
+        private ID3D11UnorderedAccessView _downscaledView;
 
         // Mipmap path (fallback)
-        private Texture2D _smallerTexture;
-        private ShaderResourceView _smallerTextureView;
+        private ID3D11Texture2D _smallerTexture;
+        private ID3D11ShaderResourceView _smallerTextureView;
 
-        private byte[] _rowBuffer;
         private byte[] _frameBuffer;
         private byte[] _lastCapturedFrame;
         private int _minCaptureTime;
@@ -91,7 +103,17 @@ void main(uint3 id : SV_DispatchThreadID)
         public int CaptureWidth { get; private set; }
         public int CaptureHeight { get; private set; }
 
-        public static String GetAvailableMonitors()
+        /// <summary>
+        /// Name of the monitor being captured, once initialized.
+        /// </summary>
+        public string MonitorName { get; private set; }
+
+        /// <summary>
+        /// true when the image is reduced with the compute shader.
+        /// </summary>
+        public bool UsesGpuDownscale => _useGpuDownscale;
+
+        public static string GetAvailableMonitors()
         {
             StringBuilder response = new StringBuilder();
             int lastAdapter = -1;
@@ -100,12 +122,11 @@ void main(uint3 id : SV_DispatchThreadID)
                 if ( monitor.AdapterIndex != lastAdapter )
                 {
                     if ( lastAdapter != -1 )
-                        response.Append("\n");
-                    response.Append($"Adapter Index {monitor.AdapterIndex}: {monitor.AdapterName}\n");
+                        response.Append('\n');
+                    response.Append($"Adapter {monitor.AdapterIndex}: {monitor.AdapterName}\n");
                     lastAdapter = monitor.AdapterIndex;
                 }
-                string name = string.IsNullOrEmpty(monitor.FriendlyName) ? "" : $" {monitor.FriendlyName}";
-                response.Append($"\tMonitor Index {monitor.MonitorIndex}: {monitor.GdiDeviceName}{name} {monitor.Width}×{monitor.Height}\n");
+                response.Append($"\tMonitor {monitor.MonitorIndex}: {monitor.GdiDeviceName} {monitor.FriendlyName} {monitor.Width}×{monitor.Height}\n");
             }
             return response.ToString();
         }
@@ -126,11 +147,12 @@ void main(uint3 id : SV_DispatchThreadID)
         public void Initialize()
         {
             if ( _scalingFactor < 1 || (_scalingFactor & (_scalingFactor - 1)) != 0 )
-                throw new Exception("Invalid scaling factor. Allowed valued are 1, 2, 4, etc.");
-            _scalingFactorLog2 = Convert.ToInt32(Math.Log(_scalingFactor, 2));
+                throw new ArgumentException("Invalid scaling factor. Allowed valued are 1, 2, 4, etc.");
+            _scalingFactorLog2 = (int) Math.Round(Math.Log(_scalingFactor, 2));
 
             int adapterIndex = _adapterIndex;
             int monitorIndex = _monitorIndex;
+            MonitorName = null;
 
             // Resolve the monitor from its stable identity, indices can change at any time.
             if ( !string.IsNullOrEmpty(_monitorDevicePath) )
@@ -140,22 +162,33 @@ void main(uint3 id : SV_DispatchThreadID)
                     throw new CaptureReinitRequiredException($"Monitor not connected: {_monitorDevicePath}");
                 adapterIndex = monitor.AdapterIndex;
                 monitorIndex = monitor.MonitorIndex;
+                MonitorName = monitor.ShortName;
                 LOG.Info($"Resolved monitor {monitor.DisplayName} to adapter {adapterIndex}, monitor {monitorIndex}");
             }
 
-            _factory = new Factory1();
-            _adapter = _factory.GetAdapter1(adapterIndex);
-            _device = new SharpDX.Direct3D11.Device(_adapter);
-            _output = _adapter.GetOutput(monitorIndex);
-            _output1 = _output.QueryInterface<Output1>();
+            try
+            {
+                _factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+                _factory.EnumAdapters1((uint) adapterIndex, out _adapter).CheckError();
+                _adapter.EnumOutputs((uint) monitorIndex, out _output).CheckError();
+                _output1 = _output.QueryInterface<IDXGIOutput1>();
+                D3D11.D3D11CreateDevice(_adapter, DriverType.Unknown, DeviceCreationFlags.None, FEATURE_LEVELS, out _device).CheckError();
+                _context = _device.ImmediateContext;
+            }
+            catch ( SharpGenException ex )
+            {
+                // The adapter or the output disappeared (monitor unplugged, driver reset...)
+                throw new CaptureReinitRequiredException($"Unable to open adapter {adapterIndex}, monitor {monitorIndex}: {ex.Message}", ex);
+            }
 
+            MonitorName ??= _output.Description.DeviceName;
             _minCaptureTime = 1000 / Math.Max(1, _maxFps);
             _captureTimer = new Stopwatch();
             _resourcesCreated = false;
             _lastCapturedFrame = null;
 
             // Exposes a sensible size before the first frame; refined once the frame is received.
-            var desktopBounds = _output.Description.DesktopBounds;
+            var desktopBounds = _output.Description.DesktopCoordinates;
             CaptureWidth = Math.Max(1, (desktopBounds.Right - desktopBounds.Left) / _scalingFactor);
             CaptureHeight = Math.Max(1, (desktopBounds.Bottom - desktopBounds.Top) / _scalingFactor);
 
@@ -163,7 +196,7 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 _duplicatedOutput = _output1.DuplicateOutput(_device);
             }
-            catch ( SharpDXException ex )
+            catch ( SharpGenException ex )
             {
                 // Typically E_ACCESSDENIED on the secure desktop (UAC, lock screen) or
                 // DXGI_ERROR_UNSUPPORTED / NOT_CURRENTLY_AVAILABLE while the display mode changes.
@@ -188,74 +221,68 @@ void main(uint3 id : SV_DispatchThreadID)
 
         private byte[] ManagedCapture()
         {
-            SharpDX.DXGI.Resource screenResource = null;
-            OutputDuplicateFrameInformation frameInformation;
+            IDXGIResource screenResource = null;
             bool frameAcquired = false;
             bool mapped = false;
 
             try
             {
-                try
-                {
-                    _duplicatedOutput.AcquireNextFrame(_frameCaptureTimeout, out frameInformation, out screenResource);
-                    frameAcquired = true;
-                }
-                catch ( SharpDXException ex )
-                {
-                    // Nothing changed on screen during the timeout: resend the last frame (may be null)
-                    if ( ex.ResultCode.Code == SharpDX.DXGI.ResultCode.WaitTimeout.Code )
-                        return _lastCapturedFrame;
+                Result result = _duplicatedOutput.AcquireNextFrame((uint) _frameCaptureTimeout, out OutduplFrameInfo frameInformation, out screenResource);
 
-                    // ACCESS_LOST (mode change, fullscreen switch), ACCESS_DENIED (secure desktop),
-                    // DEVICE_REMOVED... Everything has to be recreated.
-                    throw new CaptureReinitRequiredException($"Desktop duplication lost: {ex.Message}", ex);
-                }
+                // Nothing changed on screen during the timeout: resend the last frame (may be null)
+                if ( result == Vortice.DXGI.ResultCode.WaitTimeout )
+                    return _lastCapturedFrame;
+
+                // ACCESS_LOST (mode change, fullscreen switch), ACCESS_DENIED (secure desktop),
+                // DEVICE_REMOVED... Everything has to be recreated.
+                if ( result.Failure )
+                    throw new CaptureReinitRequiredException($"Desktop duplication lost: {result}");
+                frameAcquired = true;
 
                 // Only the mouse moved
                 if ( frameInformation.LastPresentTime == 0 && _lastCapturedFrame != null )
                     return _lastCapturedFrame;
 
-                using ( var screenTexture = screenResource.QueryInterface<Texture2D>() )
+                using ( var screenTexture = screenResource.QueryInterface<ID3D11Texture2D>() )
                 {
-                    var description = screenTexture.Description;
+                    Texture2DDescription description = screenTexture.Description;
                     if ( !_resourcesCreated )
                         CreateResources(description);
                     else if ( description.Width != _width || description.Height != _height )
                         throw new CaptureReinitRequiredException($"Desktop size changed from {_width}×{_height} to {description.Width}×{description.Height}");
 
-                    var context = _device.ImmediateContext;
                     if ( _scalingFactor == 1 )
                     {
-                        context.CopyResource(screenTexture, _stagingTexture);
+                        _context.CopyResource(_stagingTexture, screenTexture);
                     }
                     else if ( _useGpuDownscale )
                     {
-                        using ( var sourceView = new ShaderResourceView(_device, screenTexture) )
+                        using ( ID3D11ShaderResourceView sourceView = _device.CreateShaderResourceView(screenTexture) )
                         {
-                            context.ComputeShader.Set(_downscaleShader);
-                            context.ComputeShader.SetShaderResource(0, sourceView);
-                            context.ComputeShader.SetUnorderedAccessView(0, _downscaledView);
-                            context.Dispatch((CaptureWidth + 7) / 8, (CaptureHeight + 7) / 8, 1);
-                            context.ComputeShader.SetShaderResource(0, null);
-                            context.ComputeShader.SetUnorderedAccessView(0, null);
-                            context.ComputeShader.Set(null);
+                            _context.CSSetShader(_downscaleShader);
+                            _context.CSSetShaderResource(0, sourceView);
+                            _context.CSSetUnorderedAccessView(0, _downscaledView);
+                            _context.Dispatch((uint) ((CaptureWidth + 7) / 8), (uint) ((CaptureHeight + 7) / 8), 1);
+                            _context.CSSetShaderResource(0, null);
+                            _context.CSSetUnorderedAccessView(0, null);
+                            _context.CSSetShader(null);
                         }
-                        context.CopyResource(_downscaledTexture, _stagingTexture);
+                        _context.CopyResource(_stagingTexture, _downscaledTexture);
                     }
                     else
                     {
-                        context.CopySubresourceRegion(screenTexture, 0, null, _smallerTexture, 0);
-                        context.GenerateMips(_smallerTextureView);
-                        context.CopySubresourceRegion(_smallerTexture, _scalingFactorLog2, null, _stagingTexture, 0);
+                        _context.CopySubresourceRegion(_smallerTexture, 0, 0, 0, 0, screenTexture, 0);
+                        _context.GenerateMips(_smallerTextureView);
+                        _context.CopySubresourceRegion(_stagingTexture, 0, 0, 0, 0, _smallerTexture, (uint) _scalingFactorLog2);
                     }
                 }
 
-                var mapSource = _device.ImmediateContext.MapSubresource(_stagingTexture, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
+                MappedSubresource mapSource = _context.Map(_stagingTexture, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
                 mapped = true;
                 _lastCapturedFrame = ToRGBArray(mapSource);
                 return _lastCapturedFrame;
             }
-            catch ( SharpDXException ex )
+            catch ( SharpGenException ex )
             {
                 throw new CaptureReinitRequiredException($"DirectX error during capture: {ex.Message}", ex);
             }
@@ -265,7 +292,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 if ( mapped )
                 {
                     // Fixed OUT_OF_MEMORY issue on AMD Radeon cards. Ignoring all exceptions during unmapping.
-                    try { _device.ImmediateContext.UnmapSubresource(_stagingTexture, 0); } catch { }
+                    try { _context.Unmap(_stagingTexture, 0); } catch { }
                 }
                 if ( frameAcquired )
                 {
@@ -276,8 +303,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
         private void CreateResources(Texture2DDescription screenDescription)
         {
-            _width = screenDescription.Width;
-            _height = screenDescription.Height;
+            _width = (int) screenDescription.Width;
+            _height = (int) screenDescription.Height;
             CaptureWidth = Math.Max(1, _width / _scalingFactor);
             CaptureHeight = Math.Max(1, _height / _scalingFactor);
 
@@ -289,39 +316,22 @@ void main(uint3 id : SV_DispatchThreadID)
             if ( _scalingFactor > 1 && !_useGpuDownscale )
             {
                 LOG.Info("Using the mipmap downscale path");
-                var smallerTextureDesc = new Texture2DDescription
-                {
-                    CpuAccessFlags = CpuAccessFlags.None,
-                    BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
-                    Format = Format.B8G8R8A8_UNorm,
-                    Width = _width,
-                    Height = _height,
-                    OptionFlags = ResourceOptionFlags.GenerateMipMaps,
-                    MipLevels = _scalingFactorLog2 + 1,
-                    ArraySize = 1,
-                    SampleDescription = { Count = 1, Quality = 0 },
-                    Usage = ResourceUsage.Default
-                };
-                _smallerTexture = new Texture2D(_device, smallerTextureDesc);
-                _smallerTextureView = new ShaderResourceView(_device, _smallerTexture);
+                var smallerTextureDesc = new Texture2DDescription(Format.B8G8R8A8_UNorm, (uint) _width, (uint) _height,
+                    arraySize: 1, mipLevels: (uint) (_scalingFactorLog2 + 1),
+                    bindFlags: BindFlags.RenderTarget | BindFlags.ShaderResource,
+                    usage: ResourceUsage.Default, cpuAccessFlags: CpuAccessFlags.None,
+                    sampleCount: 1, sampleQuality: 0, miscFlags: ResourceOptionFlags.GenerateMips);
+                _smallerTexture = _device.CreateTexture2D(smallerTextureDesc);
+                _smallerTextureView = _device.CreateShaderResourceView(_smallerTexture);
             }
 
             // The compute shader writes RGBA, the other paths keep the desktop BGRA format.
             _stagingIsBgra = !_useGpuDownscale;
-            var stagingTextureDesc = new Texture2DDescription
-            {
-                CpuAccessFlags = CpuAccessFlags.Read,
-                BindFlags = BindFlags.None,
-                Format = _stagingIsBgra ? Format.B8G8R8A8_UNorm : Format.R8G8B8A8_UNorm,
-                Width = CaptureWidth,
-                Height = CaptureHeight,
-                OptionFlags = ResourceOptionFlags.None,
-                MipLevels = 1,
-                ArraySize = 1,
-                SampleDescription = { Count = 1, Quality = 0 },
-                Usage = ResourceUsage.Staging
-            };
-            _stagingTexture = new Texture2D(_device, stagingTextureDesc);
+            var stagingTextureDesc = new Texture2DDescription(_stagingIsBgra ? Format.B8G8R8A8_UNorm : Format.R8G8B8A8_UNorm,
+                (uint) CaptureWidth, (uint) CaptureHeight,
+                arraySize: 1, mipLevels: 1, bindFlags: BindFlags.None, usage: ResourceUsage.Staging,
+                cpuAccessFlags: CpuAccessFlags.Read, sampleCount: 1, sampleQuality: 0, miscFlags: ResourceOptionFlags.None);
+            _stagingTexture = _device.CreateTexture2D(stagingTextureDesc);
 
             _resourcesCreated = true;
             LOG.Info($"Capture resources created: {_width}×{_height} -> {CaptureWidth}×{CaptureHeight}, GPU downscale: {_useGpuDownscale}");
@@ -329,28 +339,18 @@ void main(uint3 id : SV_DispatchThreadID)
 
         private bool TryCreateGpuDownscale()
         {
-            if ( _device.FeatureLevel < SharpDX.Direct3D.FeatureLevel.Level_11_0 )
+            if ( _device.FeatureLevel < FeatureLevel.Level_11_0 )
                 return false;
             try
             {
                 byte[] bytecode = GetDownscaleShaderBytecode(_scalingFactor);
-                _downscaleShader = new ComputeShader(_device, bytecode);
+                _downscaleShader = _device.CreateComputeShader(bytecode);
 
-                var downscaledDesc = new Texture2DDescription
-                {
-                    CpuAccessFlags = CpuAccessFlags.None,
-                    BindFlags = BindFlags.UnorderedAccess,
-                    Format = Format.R8G8B8A8_UNorm,
-                    Width = CaptureWidth,
-                    Height = CaptureHeight,
-                    OptionFlags = ResourceOptionFlags.None,
-                    MipLevels = 1,
-                    ArraySize = 1,
-                    SampleDescription = { Count = 1, Quality = 0 },
-                    Usage = ResourceUsage.Default
-                };
-                _downscaledTexture = new Texture2D(_device, downscaledDesc);
-                _downscaledView = new UnorderedAccessView(_device, _downscaledTexture);
+                var downscaledDesc = new Texture2DDescription(Format.R8G8B8A8_UNorm, (uint) CaptureWidth, (uint) CaptureHeight,
+                    arraySize: 1, mipLevels: 1, bindFlags: BindFlags.UnorderedAccess, usage: ResourceUsage.Default,
+                    cpuAccessFlags: CpuAccessFlags.None, sampleCount: 1, sampleQuality: 0, miscFlags: ResourceOptionFlags.None);
+                _downscaledTexture = _device.CreateTexture2D(downscaledDesc);
+                _downscaledView = _device.CreateUnorderedAccessView(_downscaledTexture);
                 return true;
             }
             catch ( Exception ex )
@@ -370,64 +370,50 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             lock ( SHADER_CACHE_LOCK )
             {
-                byte[] bytecode;
-                if ( SHADER_CACHE.TryGetValue(factor, out bytecode) )
+                if ( SHADER_CACHE.TryGetValue(factor, out byte[] bytecode) )
                     return bytecode;
 
-                var defines = new[] { new SharpDX.Direct3D.ShaderMacro("FACTOR", factor) };
-                using ( CompilationResult result = ShaderBytecode.Compile(DOWNSCALE_SHADER, "main", "cs_5_0",
-                    ShaderFlags.OptimizationLevel3, EffectFlags.None, defines, null, "downscale.hlsl") )
-                {
-                    if ( result.Bytecode == null )
-                        throw new Exception($"Shader compilation failed: {result.Message}");
-                    bytecode = result.Bytecode.Data;
-                }
+                string source = DOWNSCALE_SHADER.Replace("__FACTOR__", factor.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                bytecode = Compiler.Compile(source, "main", "downscale.hlsl", "cs_5_0", ShaderFlags.OptimizationLevel3).ToArray();
                 SHADER_CACHE[factor] = bytecode;
                 return bytecode;
             }
         }
 
         /// <summary>
-        /// Converts the mapped staging texture into a packed RGB array, reusing the same buffers on every frame.
+        /// Converts the mapped staging texture into a packed RGB array, reusing the same buffer on every frame.
         /// </summary>
-        private byte[] ToRGBArray(DataBox mapSource)
+        private unsafe byte[] ToRGBArray(MappedSubresource mapSource)
         {
-            int rowBytes = CaptureWidth * 4;
-            int frameBytes = CaptureWidth * CaptureHeight * 3;
-            if ( _rowBuffer == null || _rowBuffer.Length != rowBytes )
-                _rowBuffer = new byte[rowBytes];
+            int width = CaptureWidth;
+            int height = CaptureHeight;
+            int frameBytes = width * height * 3;
             if ( _frameBuffer == null || _frameBuffer.Length != frameBytes )
                 _frameBuffer = new byte[frameBytes];
 
-            byte[] row = _rowBuffer;
-            byte[] frame = _frameBuffer;
-            IntPtr sourcePtr = mapSource.DataPointer;
-            int byteIndex = 0;
+            byte* source = (byte*) mapSource.DataPointer;
+            int rowPitch = (int) mapSource.RowPitch;
+            // Red and blue offsets in each 4 byte source pixel
+            int red = _stagingIsBgra ? 2 : 0;
+            int blue = _stagingIsBgra ? 0 : 2;
 
-            for ( int y = 0; y < CaptureHeight; y++ )
+            fixed ( byte* frame = _frameBuffer )
             {
-                Marshal.Copy(sourcePtr, row, 0, rowBytes);
-                if ( _stagingIsBgra )
+                byte* destination = frame;
+                for ( int y = 0; y < height; y++ )
                 {
-                    for ( int i = 0; i < rowBytes; i += 4 )
+                    byte* pixel = source + (long) y * rowPitch;
+                    byte* rowEnd = pixel + width * 4;
+                    for ( ; pixel < rowEnd; pixel += 4 )
                     {
-                        frame[byteIndex++] = row[i + 2];
-                        frame[byteIndex++] = row[i + 1];
-                        frame[byteIndex++] = row[i];
+                        destination[0] = pixel[red];
+                        destination[1] = pixel[1];
+                        destination[2] = pixel[blue];
+                        destination += 3;
                     }
                 }
-                else
-                {
-                    for ( int i = 0; i < rowBytes; i += 4 )
-                    {
-                        frame[byteIndex++] = row[i];
-                        frame[byteIndex++] = row[i + 1];
-                        frame[byteIndex++] = row[i + 2];
-                    }
-                }
-                sourcePtr = IntPtr.Add(sourcePtr, mapSource.RowPitch);
             }
-            return frame;
+            return _frameBuffer;
         }
 
         public void DelayNextCapture()
@@ -455,6 +441,8 @@ void main(uint3 id : SV_DispatchThreadID)
             _smallerTexture = null;
             _stagingTexture?.Dispose();
             _stagingTexture = null;
+            _context?.Dispose();
+            _context = null;
             _output1?.Dispose();
             _output1 = null;
             _output?.Dispose();
@@ -466,6 +454,7 @@ void main(uint3 id : SV_DispatchThreadID)
             _factory?.Dispose();
             _factory = null;
             _resourcesCreated = false;
+            _useGpuDownscale = false;
             _lastCapturedFrame = null;
             _disposed = true;
         }

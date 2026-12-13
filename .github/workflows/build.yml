@@ -11,33 +11,22 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
     steps:
       - uses: actions/checkout@v4
 
-      - uses: microsoft/setup-msbuild@v2
-
-      - uses: nuget/setup-nuget@v2
-
-      - name: Restore NuGet packages
-        run: nuget restore HyperionScreenCap.sln
-
-      - name: Build
-        run: msbuild HyperionScreenCap.sln /m /p:Configuration=Release /p:Platform="Any CPU"
-
-      - name: Upload build
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-dotnet@v4
         with:
-          name: HyperionScreenCap-${{ github.sha }}
-          path: |
-            HyperionScreenCap/bin/Release/HyperionScreenCap.exe
-            HyperionScreenCap/bin/Release/HyperionScreenCap.exe.config
+          dotnet-version: 10.0.x
 
       - name: Read version
         id: version
         shell: pwsh
         run: |
-          $m = Select-String -Path HyperionScreenCap/Properties/AssemblyInfo.cs -Pattern '^\[assembly: AssemblyVersion\("(\d+)\.(\d+)\.(\d+)'
-          $v = "$($m.Matches[0].Groups[1].Value).$($m.Matches[0].Groups[2].Value).$($m.Matches[0].Groups[3].Value)"
+          [xml]$project = Get-Content HyperionScreenCap/HyperionScreenCap.csproj
+          $v = ($project.Project.PropertyGroup | Where-Object { $_.Version } | Select-Object -First 1).Version
           if ("${{ github.ref_name }}" -eq "master") { $tag = "v$v"; $pre = "false" }
           else { $tag = "v$v-preview.${{ github.run_number }}"; $pre = "true" }
           gh release view $tag -R ${{ github.repository }} *> $null
@@ -49,11 +38,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - name: Package release
-        if: github.event_name == 'push' && (github.ref_name == 'master' || startsWith(github.ref_name, 'preview/')) && steps.version.outputs.exists == 'false'
+      - name: Publish (self-contained)
+        run: dotnet publish HyperionScreenCap/HyperionScreenCap.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out/self-contained
+
+      - name: Publish (needs the .NET 10 Desktop Runtime)
+        run: dotnet publish HyperionScreenCap/HyperionScreenCap.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o out/framework-dependent
+
+      - name: Package
         shell: pwsh
         run: |
-          Compress-Archive -Path HyperionScreenCap/bin/Release/HyperionScreenCap.exe, HyperionScreenCap/bin/Release/HyperionScreenCap.exe.config -DestinationPath "HyperionScreenCap-${{ steps.version.outputs.tag }}.zip"
+          $tag = "${{ steps.version.outputs.tag }}"
+          Compress-Archive -Path out/self-contained/HyperionScreenCap.exe -DestinationPath "HyperionScreenCap-$tag-win-x64.zip"
+          Compress-Archive -Path out/framework-dependent/HyperionScreenCap.exe -DestinationPath "HyperionScreenCap-$tag-win-x64-requires-dotnet10.zip"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: HyperionScreenCap-${{ steps.version.outputs.tag }}
+          path: HyperionScreenCap-*.zip
 
       - name: Publish GitHub release
         if: github.event_name == 'push' && (github.ref_name == 'master' || startsWith(github.ref_name, 'preview/')) && steps.version.outputs.exists == 'false'
@@ -62,6 +64,6 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: HyperionScreenCap ${{ steps.version.outputs.tag }}
-          files: HyperionScreenCap-${{ steps.version.outputs.tag }}.zip
+          files: HyperionScreenCap-*.zip
           prerelease: ${{ steps.version.outputs.prerelease }}
           body_path: RELEASE_NOTES.md
