@@ -31,7 +31,7 @@ namespace HyperionScreenCap
 
         public event EventHandler EditRequested;
         public event EventHandler DeleteRequested;
-        public event EventHandler EnabledChanged;
+        public event EventHandler EnabledToggled;
 
         public TaskCard(HyperionTaskConfiguration configuration)
         {
@@ -71,7 +71,7 @@ namespace HyperionScreenCap
             _enabled.CheckedChanged += (sender, e) =>
             {
                 Configuration.Enabled = _enabled.Checked;
-                EnabledChanged?.Invoke(this, EventArgs.Empty);
+                EnabledToggled?.Invoke(this, EventArgs.Empty);
             };
             Button edit = Theme.SecondaryButton("Edit");
             edit.Click += (sender, e) => EditRequested?.Invoke(this, EventArgs.Empty);

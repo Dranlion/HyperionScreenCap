@@ -39,6 +39,7 @@ namespace HyperionScreenCap
                 AppDomain.CurrentDomain.UnhandledException += (sender, e) => LOG.Fatal("Unhandled exception", e.ExceptionObject as Exception);
 
                 SettingsManager.Load();
+                StartupManager.RefreshPath();
                 ApplicationConfiguration.Initialize();
                 Theme.Apply(SettingsManager.Settings.Theme);
 

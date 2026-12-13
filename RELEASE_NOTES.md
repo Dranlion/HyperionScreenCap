@@ -1,18 +1,20 @@
-## HyperionScreenCap 2.10.0
+## HyperionScreenCap 3.0
 
-First release of this fork, focused on stability.
+### Highlights
+- **Runs on .NET 10.** Nothing else to install: no .NET Framework, DirectX runtime or Visual C++ redistributable.
+- **New settings window.** Each screen shows a live preview of the image sent to Hyperion and its state (FPS, connected servers, errors). The screen editor is clearer: monitor by name, image size with the resulting resolution, servers with a connection test.
+- **Start with Windows** option and **light / dark theme** (follows Windows by default).
 
-### Fixes
-- Sleep, monitor power-off, session lock: capture pauses and resumes cleanly instead of stopping for good.
-- Resolution changes, exclusive fullscreen games and display changes no longer stop the capture: it rebuilds itself automatically.
-- Screens no longer get swapped: each capture is now tied to a monitor by its identity (name and device path), not by its position in the GPU list.
-- Each Hyperion server reconnects on its own, with a bounded timeout and backoff, without blocking the others.
+### Under the hood
+- SharpDX and SlimDX (unmaintained) replaced by Vortice.Windows.
+- Google.FlatBuffers instead of FlatBuffers.Core; Protobuf messages encoded directly (no more Google.ProtocolBuffers 2.4); messages sent in a single write with reused buffers.
+- HTTP API on HttpListener, update check with HttpClient, settings in JSON, log4net 3.6.
 
-### Improvements
-- New "Monitor" selector in the capture settings (recommended over raw adapter/monitor indexes).
-- Optional GPU downscale (compute shader) to reduce VRAM use and CPU load.
-- Each frame is captured once and sent to every server.
-- Fewer allocations per frame.
+### Upgrading from 2.x
+- Your settings are imported automatically on the first start. They are now stored in `%LocalAppData%\HyperionScreenCap\settings.json`, the logs in `%LocalAppData%\HyperionScreenCap\logs`.
+- DirectX 9 capture was removed (Windows 10 or later is required). DirectX 9 captures are converted to DirectX 11: check their monitor in the settings.
+- Quit the 2.x version before starting this one.
 
-### Install
-Download the zip below, extract it and replace your existing `HyperionScreenCap.exe` (your settings are kept).
+### Download
+- `…-win-x64.zip`: works as is (the .NET runtime is included).
+- `…-win-x64-requires-dotnet10.zip`: much smaller, needs the .NET 10 Desktop Runtime.

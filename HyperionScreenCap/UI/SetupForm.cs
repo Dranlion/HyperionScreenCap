@@ -226,7 +226,7 @@ namespace HyperionScreenCap
                 Margin = new Padding(0)
             };
             page.Controls.Add(content);
-            page.Resize += (sender, e) => FitWidth(page, content);
+            page.ClientSizeChanged += (sender, e) => FitWidth(page, content);
             content.ControlAdded += (sender, e) => FitWidth(page, content);
             stack = content;
             return page;
@@ -329,7 +329,7 @@ namespace HyperionScreenCap
                 var card = new TaskCard(configuration);
                 card.EditRequested += (sender, e) => EditScreen(card);
                 card.DeleteRequested += (sender, e) => DeleteScreen(card);
-                card.EnabledChanged += (sender, e) => MarkDirty();
+                card.EnabledToggled += (sender, e) => MarkDirty();
                 if ( width > 0 )
                     card.Width = width;
                 _cards.Controls.Add(card);

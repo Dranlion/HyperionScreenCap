@@ -1,70 +1,61 @@
 # Hyperion Screen Capture (Windows Grabber)
 
 <p>
-<a href="https://github.com/sabaatworld/HyperionScreenCap/releases"><img src="https://img.shields.io/github/v/release/sabaatworld/HyperionScreenCap?include_prereleases"/></a>
-<a href="https://github.com/sabaatworld/HyperionScreenCap/releases"><img src="https://img.shields.io/github/release-date/sabaatworld/HyperionScreenCap"/></a>
-<a href="https://github.com/sabaatworld/HyperionScreenCap/releases"><img src="https://img.shields.io/github/downloads/sabaatworld/HyperionScreenCap/total?color=ffa500"/></a>
+<a href="https://github.com/Dranlion/HyperionScreenCap/releases"><img src="https://img.shields.io/github/v/release/Dranlion/HyperionScreenCap?include_prereleases"/></a>
+<a href="https://github.com/Dranlion/HyperionScreenCap/actions"><img src="https://github.com/Dranlion/HyperionScreenCap/actions/workflows/build.yml/badge.svg"/></a>
 </p>
 
-Windows screen capture program for the [Hyperion](https://github.com/tvdzwan/hyperion) open-source Ambilight project.
+Windows screen capture program for [Hyperion.ng](https://github.com/hyperion-project/hyperion.ng) and the original [Hyperion](https://github.com/tvdzwan/hyperion) ambilight projects.
+It captures one or more monitors with the DirectX 11 desktop duplication API, reduces the image on the graphics card and sends it to the FlatBuffers (Hyperion.ng) or Protobuf interface of one or more Hyperion servers.
 
-> **About this fork** — Maintained continuation of [sabaatworld/HyperionScreenCap](https://github.com/sabaatworld/HyperionScreenCap) (last release in 2022). Changes in 2.10:
-> - Monitors are identified by their Windows device identity instead of adapter/monitor indices, so captures no longer swap after sleep, resolution changes or fullscreen switches.
-> - The capture never gives up: it recovers automatically from sleep, lock screen, UAC prompts, exclusive fullscreen, resolution changes and Hyperion server restarts.
-> - Optional pause when the monitors are turned off (with "Pause on system suspend").
-> - Lower video memory use: the image is downscaled directly on the GPU, without a full resolution copy of the screen.
-> - Lower CPU use and less garbage collection when converting the captured image.
-> - Fixes with several Hyperion servers per capture (one frame captured once for all servers, second server now connected), flatbuffers priority registered again after a reconnection.
+> **About this fork** — Maintained continuation of [sabaatworld/HyperionScreenCap](https://github.com/sabaatworld/HyperionScreenCap) (last release in 2022).
 
-The program uses DirectX 9/11 to capture the screen, resize it and send it to the FlatBuffer or ProtoBuffer interface of Hyperion.
+## What's new
 
-**Changelog and official forum thread:** https://hyperion-project.org/threads/1018
+### 3.0
+- Runs on .NET 10. No more .NET Framework, DirectX runtime or Visual C++ redistributables to install.
+- New settings window: each screen with a live preview of the image sent to Hyperion, its state (FPS, connected servers, errors), and a clearer editor for the monitor, image size and servers, with a connection test.
+- Start with Windows option, light / dark theme.
+- Libraries replaced or updated: Vortice.Windows instead of SharpDX and SlimDX (unmaintained), Google.FlatBuffers, log4net 3.6, System.Text.Json; Protobuf messages are encoded directly.
+- Settings stored in `%LocalAppData%\HyperionScreenCap\settings.json`, imported automatically from 2.x. Logs in `%LocalAppData%\HyperionScreenCap\logs`.
+- DirectX 9 capture removed (Windows 10 or later is required): DirectX 9 captures are converted to DirectX 11.
 
-## Dependencies
-
-**The following dependencies need to be installed manually**
-
-[Microsoft DotNet 4.0](https://www.microsoft.com/en-us/download/details.aspx?id=17718)
-
-[DirectX End-User Runtime](https://www.microsoft.com/en-us/download/details.aspx?displaylang=en&id=35)
-
-**If screen capture is not working, install the following dependencies as well**
-
-[Visual C++ Redistributable for Visual Studio 2012](https://www.microsoft.com/en-us/download/details.aspx?id=30679)
-
-[Microsoft Visual C++ 2010 Service Pack 1](https://www.microsoft.com/en-us/download/details.aspx?id=26999)
-
-[Microsoft Visual C++ 2008 Service Pack 1](https://www.microsoft.com/en-us/download/details.aspx?id=26368)
+### 2.10
+- Monitors are identified by their Windows device identity instead of adapter/monitor indices, so captures no longer swap after sleep, resolution changes or fullscreen switches.
+- The capture never gives up: it recovers automatically from sleep, lock screen, UAC prompts, exclusive fullscreen, resolution changes and Hyperion server restarts.
+- Optional pause when the monitors are turned off.
+- Lower video memory and CPU use: the image is downscaled directly on the GPU.
+- Fixes with several Hyperion servers per capture.
 
 ## Download
 
-Simply download and install [SetupHyperionScreenCapture.exe](https://github.com/sabaatworld/HyperionScreenCap/releases) from the latest release.
+Download the zip of the [latest release](https://github.com/Dranlion/HyperionScreenCap/releases), extract `HyperionScreenCap.exe` wherever you want and run it.
+
+- `HyperionScreenCap-vX-win-x64.zip`: works as is (the .NET runtime is included).
+- `HyperionScreenCap-vX-win-x64-requires-dotnet10.zip`: much smaller, needs the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0).
+
+Requires Windows 10 or 11, 64 bit.
 
 ## Configuration
 
-The application can be configured using the setup window which can be accessed by right clicking on the system tray icon. The defaults for most of the settings should work out of the box.
-Description of the configuration parameters can be found on the help tab of the setup window.
+Open the settings from the icon in the notification area (right click, *Settings…*):
 
-## Setup Window
+1. **Screens**: *Add screen*, choose the monitor, keep the recommended image size (1/32) and enter the address of your Hyperion server (port 19400 for Hyperion.ng). *Test connection* checks that the server is reachable.
+2. **Save**: the capture starts and each screen shows a live preview of what is sent to Hyperion.
+3. **General**: start with Windows, pause when the session is locked or the screens are off, notifications, theme.
+4. **Remote control**: optional HTTP API (`http://<pc>:9191/API?command=ON|OFF|STATE`) for home automation.
 
-### Manage screen capture configurations and other application level settings.
+## Build
 
-![Setup Window General Tab](Screenshots/1.png)
+```
+dotnet publish HyperionScreenCap/HyperionScreenCap.csproj -c Release -r win-x64 -p:PublishSingleFile=true
+```
 
-
-### Select between DirectX11 & DirectX9 capture methods and define one or more Hyperion server destinations.
-
-![Setup Window Edit Capture Configuration](Screenshots/2.png)
-
-### Use the help tab to understand how to configure screen captures.
-
-![Setup Window Help Tab](Screenshots/3.png)
-
-## DirectX11 4K @ 60Hz HDR Demo
-
-[![Hyperion TV Ambient Light 4K 60Hz](https://img.youtube.com/vi/gY6-J97fXKc/0.jpg)](https://www.youtube.com/watch?v=gY6-J97fXKc "Hyperion TV Ambient Light 4K 60Hz")
+GitHub Actions builds every push. A version pushed on `master` is published as a release, a branch named `preview/*` as a pre-release.
 
 ## Credits
+
+Original application by [@sabaatworld](https://github.com/sabaatworld) and hanselb, under the MIT license.
 
 Icons made by [mynamepong](https://www.flaticon.com/authors/mynamepong), [Good Ware](https://www.flaticon.com/authors/good-ware), [Freepik](https://www.flaticon.com/authors/freepik)
 and [Kiranshastry](https://www.flaticon.com/authors/kiranshastry) from [www.flaticon.com](https://www.flaticon.com/)

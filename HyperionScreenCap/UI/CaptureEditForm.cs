@@ -103,7 +103,7 @@ namespace HyperionScreenCap
                 BackColor = Theme.WindowBackground
             };
             _scroll.Controls.Add(_stack);
-            _scroll.Resize += (sender, e) => UpdateWidths();
+            _scroll.ClientSizeChanged += (sender, e) => UpdateWidths();
 
             // Screen
             CardPanel screen = Theme.Section("Screen", "The monitor whose edges are reproduced by the LEDs. It is followed even if Windows renumbers the screens.");
@@ -195,6 +195,7 @@ namespace HyperionScreenCap
             _previewTimer.Tick += (sender, e) => UpdatePreview();
             _previewTimer.Start();
             UpdatePreview();
+            Shown += (sender, e) => UpdateWidths();
             FormClosed += (sender, e) =>
             {
                 _previewTimer.Stop();
