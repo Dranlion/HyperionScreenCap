@@ -23,7 +23,7 @@ public class ImageTypeUnion {
   public T As<T>() where T : class { return this.Value as T; }
   public hyperionnet.RawImageT AsRawImage() { return this.As<hyperionnet.RawImageT>(); }
 
-  public static int Pack(FlatBuffers.FlatBufferBuilder builder, ImageTypeUnion _o) {
+  public static int Pack(Google.FlatBuffers.FlatBufferBuilder builder, ImageTypeUnion _o) {
     switch (_o.Type) {
       default: return 0;
       case ImageType.RawImage: return hyperionnet.RawImage.Pack(builder, _o.AsRawImage()).Value;

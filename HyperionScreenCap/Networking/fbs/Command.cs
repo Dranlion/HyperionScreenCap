@@ -29,7 +29,7 @@ public class CommandUnion {
   public hyperionnet.ClearT AsClear() { return this.As<hyperionnet.ClearT>(); }
   public hyperionnet.RegisterT AsRegister() { return this.As<hyperionnet.RegisterT>(); }
 
-  public static int Pack(FlatBuffers.FlatBufferBuilder builder, CommandUnion _o) {
+  public static int Pack(Google.FlatBuffers.FlatBufferBuilder builder, CommandUnion _o) {
     switch (_o.Type) {
       default: return 0;
       case Command.Color: return hyperionnet.Color.Pack(builder, _o.AsColor()).Value;

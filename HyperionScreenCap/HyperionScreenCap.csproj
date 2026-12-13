@@ -43,7 +43,7 @@
     <PackageReference Include="Vortice.DXGI" Version="3.6.2" />
     <PackageReference Include="Vortice.D3DCompiler" Version="3.6.2" />
     <PackageReference Include="Google.FlatBuffers" Version="25.2.10" />
-    <PackageReference Include="log4net" Version="3.0.4" />
+    <PackageReference Include="log4net" Version="3.6.0" />
   </ItemGroup>
 
   <ItemGroup>
